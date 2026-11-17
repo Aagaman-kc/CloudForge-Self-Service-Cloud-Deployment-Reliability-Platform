@@ -1,6 +1,9 @@
 from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
+from sqlalchemy import text
+
+from app.db import get_engine
 
 SERVICE_NAME = "cloudforge"
 SERVICE_VERSION = "1.0.0"
@@ -30,14 +33,22 @@ def health() -> JSONResponse:
 
 @app.get("/readyz")
 def readyz() -> JSONResponse:
-    checks = {
-        "database": "skipped",
-    }
-    is_ready = True
-    for status in checks.values():
-        if status not in ("ok", "skipped"):
-            is_ready = False
-            break
+    checks = {}
+    engine = get_engine()
+
+    if engine is None:
+        checks["database"] = "skipped"
+    else:
+        try:
+            with engine.connect() as conn:
+                conn.execute(text("SELECT 1"))
+            checks["database"] = "ok"
+        except Exception:
+            checks["database"] = "error"
+
+    # Ready if none of the checks resulted in "error"
+    is_ready = "error" not in checks.values()
+
     if is_ready:
         return JSONResponse(
             content={"status": "ready", "checks": checks},
