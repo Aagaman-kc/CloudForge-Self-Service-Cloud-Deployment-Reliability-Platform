@@ -28,7 +28,6 @@ def health() -> JSONResponse:
     )
 
 
-
 @app.get("/readyz")
 def readyz() -> JSONResponse:
     checks = {
