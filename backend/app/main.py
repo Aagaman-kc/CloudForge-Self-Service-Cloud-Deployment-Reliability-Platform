@@ -1,6 +1,6 @@
 from fastapi import FastAPI, Response
 from fastapi.responses import JSONResponse
-from prometheus_client import Counter, CONTENT_TYPE_LATEST, generate_latest
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest
 
 
 SERVICE_NAME = "cloudforge"
@@ -30,7 +30,7 @@ def health() -> JSONResponse:
 
 
 
-@app.get("/readyz")
+"""@app.get("/readyz")
 def readyz() -> JSONResponse:
     checks = {
         "database": "skipped",
@@ -42,7 +42,27 @@ def readyz() -> JSONResponse:
             "checks": checks,
         },
         status_code=200 if ready else 503,
-    )
+    )"""
+@app.get("/readyz")
+def readyz() -> JSONResponse:
+    checks = {
+        "database": "skipped",
+    }
+    is_ready = True
+    for status in checks.values():
+        if status not in ("ok", "skipped"):
+            is_ready = False
+            break
+    if is_ready:
+        return JSONResponse(
+            content={"status": "ready", "checks": checks},
+            status_code=200,
+        )
+    else:
+        return JSONResponse(
+            content={"status": "not_ready", "checks": checks},
+            status_code=503,
+        )
 
 
 @app.get("/metrics")
