@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Env & secrets
+.env
+.env.*
+!.env.example
+
+# Node (for later)
+node_modules/
+
+# Docker / OS
+.DS_Store
+Thumbs.db
+
+# Terraform (Day 5)
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+crash.log
+
+# IDE
+.vscode/
+.idea/
+
+# Local data
+*.sqlite3
+*.db
+
+# Build artifacts
+dist/
+build/
+*.log
