@@ -1,0 +1,11 @@
+{{- if .Values.namespace.quota -}}
+apiVersion: v1
+kind: ResourceQuota
+metadata:
+  name: {{ include "app-template.fullname" . }}-quota
+  labels:
+    {{- include "app-template.labels" . | nindent 4 }}
+spec:
+  hard:
+    {{- toYaml .Values.namespace.quota | nindent 4 }}
+{{- end }}

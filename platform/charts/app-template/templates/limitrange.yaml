@@ -1,0 +1,15 @@
+{{- if .Values.namespace.limitRange -}}
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: {{ include "app-template.fullname" . }}-limits
+  labels:
+    {{- include "app-template.labels" . | nindent 4 }}
+spec:
+  limits:
+    - type: Container
+      default:
+        {{- toYaml .Values.namespace.limitRange.default | nindent 8 }}
+      defaultRequest:
+        {{- toYaml .Values.namespace.limitRange.defaultRequest | nindent 8 }}
+{{- end }}

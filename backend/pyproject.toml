@@ -43,3 +43,4 @@ strict = true
 testpaths = ["tests"]
 filterwarnings = ["ignore::DeprecationWarning"]
 markers = ["integration: requires external services"]
+

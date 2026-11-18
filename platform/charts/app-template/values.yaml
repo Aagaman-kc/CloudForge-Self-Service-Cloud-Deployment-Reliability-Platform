@@ -1,0 +1,52 @@
+# Per-app values. The platform overrides these per deploy.
+app:
+  name: sample-app
+
+replicaCount: 1
+
+image:
+  repository: sample-app
+  tag: latest
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8000
+
+ingress:
+  enabled: true
+  className: nginx
+  host: sample-app.localhost
+  path: /
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+serviceAccount:
+  create: true
+  name: ""
+
+# Namespace-level guardrails. Applied once per namespace.
+namespace:
+  quota:
+    requests.cpu: "1"
+    requests.memory: 1Gi
+    limits.cpu: "2"
+    limits.memory: 2Gi
+  limitRange:
+    default:
+      cpu: 500m
+      memory: 256Mi
+    defaultRequest:
+      cpu: 100m
+      memory: 128Mi
+
+# NetworkPolicy is opt-in for D2. Day 4 turns this on alongside Kyverno.
+networkPolicy:
+  enabled: false
+  ingressNamespace: ingress-nginx
