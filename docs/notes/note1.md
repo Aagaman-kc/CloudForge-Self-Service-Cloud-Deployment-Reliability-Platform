@@ -692,8 +692,51 @@ The next backend work builds on this foundation—for example, adding configurat
 
 Try answering without looking back:
 
-1. Why does CloudForge need a backend API?
-2. Why did we choose FastAPI?
+1. Why FastAPI for CloudForge? (short version)
+Because CloudForge's backend is a coordinator, not a feature.
+
+The backend will talk to five external systems on every request:
+
+Kubernetes API — to watch rollout status
+
+Git — to commit desired state
+
+Prometheus — to query SLO metrics
+
+Postgres — to record deployments and events
+
+GitHub — to receive PR webhooks
+
+Python has first-class, well-maintained clients for all five. FastAPI gives us:
+
+Routing + validation (Pydantic schemas = request/response contracts)
+
+Async (needed to call 5 external APIs concurrently without blocking)
+
+Auto OpenAPI docs at /docs (a live demo asset — hiring managers click through it)
+
+The one-line pitch: FastAPI is the smallest amount of code to build an API that orchestrates many other systems, in the language with the best libraries for those systems.
+
+2. What will the backend do? (short version)
+It's the control plane. It never touches the cluster directly.
+
+Job	What it does
+Accept	HTTP API + Jinja/HTMX UI + GitHub webhooks
+Validate & gate	Security check, budget check, error-budget check → 409 if any fail
+Write desired state to Git	Commit Helm-rendered manifests to gitops/envs/...
+Watch results	Query Prometheus for SLOs, query K8s for rollout status
+Record everything	Every mutation writes an events row (audit trail by construction)
+Plus a background reconciler loop (in-process, not a separate worker) that:
+
+Samples SLOs every minute
+
+Sweeps TTL'd preview environments every 10 minutes
+
+Detects drift between Git and cluster
+
+The architectural rule (the whole point):
+
+The API commits to Git; ArgoCD converges the cluster. The API does not kubectl apply. Every deploy is reviewable, revertable, auditable by construction.
 3. What is the difference between FastAPI and Uvicorn?
 4. What happens when a client sends `GET /health`?
 5. What does `@app.get("/health")` do?

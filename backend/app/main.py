@@ -22,6 +22,7 @@ app = FastAPI(
 
 @app.get("/health")
 def health() -> JSONResponse:
+    HEALTH_CHECKS_TOTAL.inc()
     return JSONResponse(
         content={
             "status": "healthy",

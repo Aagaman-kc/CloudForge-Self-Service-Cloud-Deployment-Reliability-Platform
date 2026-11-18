@@ -1,13 +1,25 @@
 
 # Note 2 — CloudForge: PostgreSQL, Docker, and Integration Testing
 
-> **Goal:** Understand how CloudForge evolves from a basic FastAPI application into a containerized backend that communicates with a real PostgreSQL database.
+> **Goal:** Build on Note 1 and learn how the CloudForge API connects to PostgreSQL, runs in Docker, and is tested.
 >
-> **Learning approach:** Each section explains:
-> 1. What are we adding?
-> 2. Why do we need it?
-> 3. How does it work?
-> 4. How does it connect to the next component?
+> **How to use this note:** Follow the sections in order. Run commands from the directory shown, and keep the code examples for each file together. The final sections explain how to test the result and review the main ideas.
+
+## Before You Begin
+
+- Complete Note 1 so the FastAPI app and its original tests already exist.
+- Have Python 3.12, Git, and Docker Desktop installed.
+- Use PowerShell for the commands in this note.
+- A command that says `cd C:\projects\CloudForge` runs from the repository root. A command that says `cd C:\projects\CloudForge\backend` runs from the backend folder.
+
+You will use two database addresses in this lesson:
+
+| Where the Python code runs | Database host in the URL |
+|---|---|
+| API inside Docker Compose | `postgres` |
+| Tests running directly in PowerShell | `localhost` |
+
+This difference is important: `localhost` always means “this machine or container,” not “the other service.”
 
 ---
 
@@ -21,7 +33,7 @@ In Note 1, we created a basic FastAPI application with three endpoints:
 | `/readyz` | Checks whether the API is ready to receive traffic. |
 | `/metrics` | Exposes application metrics for Prometheus. |
 
-However, there was one important limitation: the database check was only a placeholder.
+At that point, `/readyz` did not contact a database. Its database result was only a placeholder:
 
 ```python
 checks = {
@@ -29,9 +41,7 @@ checks = {
 }
 ```
 
-The API was not actually communicating with PostgreSQL.
-
-In this lesson, we connect all the pieces.
+This note replaces that placeholder with a real PostgreSQL check, then shows how Docker runs the API and database together.
 
 ### What we will build
 
@@ -93,7 +103,7 @@ In this lesson, we connect all the pieces.
        GitHub Actions verifies committed code.
 ```
 
-Keep this main idea in mind:
+Here is the job of each component:
 
 - FastAPI handles HTTP requests.
 - SQLAlchemy manages database access.
@@ -101,24 +111,22 @@ Keep this main idea in mind:
 - Docker packages and runs services.
 - Docker Compose connects multiple containers.
 - Pytest verifies application behaviour.
-- GitHub Actions automates code verification.
+- GitHub Actions runs code checks automatically when changes are pushed.
 
 ---
 
 # 2. Add Database Dependencies
 
-## 2.1 What are SQLAlchemy and Psycopg?
+## 2.1 What Are SQLAlchemy and Psycopg?
 
-We need two important Python packages.
+The API needs two Python packages to talk to PostgreSQL:
 
 | Package | Responsibility |
 |---|---|
 | `sqlalchemy` | Python database toolkit. Creates engines, manages connections, and executes SQL. |
 | `psycopg[binary]` | PostgreSQL driver. Communicates with a PostgreSQL server. |
 
-They are not the same thing.
-
-Think of the connection like this:
+They do different jobs. Think of SQLAlchemy as the connection manager and Psycopg as the PostgreSQL-speaking driver:
 
 ```text
        FastAPI Application
@@ -135,13 +143,11 @@ Think of the connection like this:
            PostgreSQL
 ```
 
-SQLAlchemy is the higher-level database toolkit.
-
-Psycopg is the driver that allows Python to communicate with PostgreSQL.
+Your application asks SQLAlchemy to run a query. SQLAlchemy uses Psycopg to send that query to PostgreSQL.
 
 ## 2.2 Update backend/pyproject.toml
 
-Replace the existing file with:
+Update `backend/pyproject.toml` so its dependencies and settings match this example. If the file contains project-specific entries not shown here, keep them and add only the relevant settings instead of deleting them.
 
 ```toml
 [project]
@@ -202,7 +208,7 @@ markers = [
 "psycopg[binary]>=3.2",
 ```
 
-These install SQLAlchemy and the PostgreSQL driver.
+These add SQLAlchemy and Psycopg to the project. Installing the project again in the next step makes them available in your virtual environment.
 
 **B. Build system**
 
@@ -212,7 +218,7 @@ requires = ["setuptools>=68", "wheel"]
 build-backend = "setuptools.build_meta"
 ```
 
-This tells Python packaging tools how to build and install our project.
+This tells packaging tools how to build and install the project.
 
 - `setuptools` is the build backend.
 - `wheel` provides wheel-package support.
@@ -225,7 +231,7 @@ This tells Python packaging tools how to build and install our project.
 include = ["app*"]
 ```
 
-This tells setuptools to discover Python packages whose names begin with `app`.
+This tells setuptools to include the `app` package and its subpackages when installing the project.
 
 **D. Integration test marker**
 
@@ -235,25 +241,23 @@ markers = [
 ]
 ```
 
-This allows us to identify tests requiring external services such as PostgreSQL.
+This gives PostgreSQL-dependent tests a label, so they can be run separately from tests that do not need a database.
 
 ## 2.3 Reinstall the Project
 
-Open PowerShell.
-
-Navigate to the backend directory:
+Open PowerShell and go to the backend directory:
 
 ```powershell
 cd C:\projects\CloudForge\backend
 ```
 
-Activate your virtual environment if necessary:
+Activate the virtual environment if you created one:
 
 ```powershell
 .venv\Scripts\Activate.ps1
 ```
 
-Install the updated project:
+Install or update the project and its development tools:
 
 ```powershell
 pip install -e ".[dev]"
@@ -267,7 +271,7 @@ Understand the command:
 | `-e` | Editable installation |
 | `[dev]` | Install optional development dependencies |
 
-Verify installation:
+Check that both database packages are installed:
 
 ```powershell
 pip show sqlalchemy
@@ -282,9 +286,9 @@ pip show psycopg
 
 ## 3.1 Why Do We Need Configuration?
 
-Our application needs to know how to connect to PostgreSQL.
+The API needs a database URL to connect to PostgreSQL.
 
-We could write the database URL directly in Python code, but that would be a bad practice.
+Putting that URL directly in Python code would couple the code to one database and could expose a password.
 
 Problems:
 
@@ -293,7 +297,7 @@ Problems:
 - Local development and production require different configurations.
 - Tests should be able to run without PostgreSQL.
 
-Instead, we read configuration from environment variables.
+Instead, the running environment supplies configuration. An environment variable is a named value available to a process.
 
 An environment variable is a value supplied to a running process by its environment.
 
@@ -302,6 +306,8 @@ Example:
 ```text
 CF_DATABASE_URL=postgresql+psycopg://cloudforge:password@localhost:5432/cloudforge
 ```
+
+Here, `localhost` is an example for code running on your computer. The API container uses `postgres` as the host; the host-side integration test uses `localhost`.
 
 ## 3.2 Create backend/app/config.py
 
@@ -331,7 +337,7 @@ settings = Settings()
 from pydantic_settings import BaseSettings, SettingsConfigDict
 ```
 
-`BaseSettings` creates a settings class that can read environment variables.
+`BaseSettings` lets a class load and validate application settings, including values from environment variables.
 
 `SettingsConfigDict` configures how the class reads configuration.
 
@@ -341,7 +347,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
 ```
 
-This class describes the configuration CloudForge understands.
+This class declares the configuration values CloudForge understands.
 
 ### Set the environment prefix
 
@@ -360,7 +366,7 @@ model_config = SettingsConfigDict(
 | `service_name` | `CF_SERVICE_NAME` |
 | `service_version` | `CF_SERVICE_VERSION` |
 
-This keeps CloudForge's configuration separate from unrelated environment variables.
+For example, `database_url` maps to `CF_DATABASE_URL`. The prefix helps distinguish CloudForge settings from other environment variables.
 
 ### Define settings
 
@@ -376,11 +382,10 @@ The important line:
 database_url: str | None = None
 ```
 
-It means:
+Read the annotation and default separately:
 
-- `str`: the database URL can be a string.
-- `None`: the database URL can be absent.
-- `= None`: no database URL is configured by default.
+- `str | None`: the value may be a string or `None`.
+- `= None`: use `None` when no value is supplied.
 
 We now have two operating modes.
 
@@ -395,9 +400,9 @@ We now have two operating modes.
 settings = Settings()
 ```
 
-This creates one settings object when the module is imported.
+This creates a settings object when the module is first imported.
 
-Other application modules can import and use it.
+Other modules can import this object and read its values. Because it is created during import, set environment variables before starting Python or pytest.
 
 ## 3.4 Configuration Flow
 
@@ -417,6 +422,56 @@ Other application modules can import and use it.
         Database Connection Code
 ```
 
+## 3.5 How Docker Compose Supplies Settings
+
+Docker Compose does not give the YAML file to Python. Instead, it places the configured value in the API container's process environment before starting the API:
+
+```yaml
+environment:
+  CF_DATABASE_URL: postgresql+psycopg://cloudforge:cloudforge@postgres:5432/cloudforge
+```
+
+The value travels through these steps:
+
+```text
+docker-compose.yml → Docker sets OS environment → os.environ → Settings() → settings.database_url
+```
+
+`os.environ` is Python's view of the environment for the current process. The API reads the environment supplied to its container; it does not automatically read values from your PowerShell process or the PostgreSQL container.
+
+`Settings()` matches each field to an environment variable using `env_prefix` and the field name:
+
+| Python field | Environment variable |
+|---|---|
+| `service_name` | `CF_SERVICE_NAME` |
+| `service_version` | `CF_SERVICE_VERSION` |
+| `database_url` | `CF_DATABASE_URL` |
+
+For this `Settings` class, Pydantic Settings uses the first available value in this order:
+
+1. Explicit constructor arguments, such as `Settings(database_url="...")`.
+2. Environment variables.
+3. The field default, such as `database_url = None`.
+
+This example does not configure a dotenv file or a secrets directory.
+
+For Docker Compose:
+
+- A matching variable overrides the field default.
+- An unset variable falls back to the field default.
+- `extra="ignore"` tells the settings model to ignore unrelated configuration entries.
+- Pydantic validates and converts the selected value.
+- An invalid value raises `ValidationError` during `Settings()` creation.
+
+Do not set `CF_DATABASE_URL` to an empty string to mean “no database.” An empty string is still a value, so the app will try to use it as a URL. Leave the variable unset to use the `None` default.
+
+To see the difference between the environment value and the final settings object, run these commands while the stack is running:
+
+```powershell
+docker compose exec api python -c "import os; print(os.environ.get('CF_DATABASE_URL'))"
+docker compose exec api python -c "from app.config import settings; print(settings.model_dump())"
+```
+
 ---
 
 # 4. Create the Database Engine
@@ -425,7 +480,7 @@ Other application modules can import and use it.
 
 ## 4.1 What Is a Database Engine?
 
-In SQLAlchemy, an Engine is the central object responsible for database connectivity.
+In SQLAlchemy, an Engine is the object your application uses to manage database access. It is not the database itself.
 
 It knows how to:
 
@@ -434,9 +489,7 @@ It knows how to:
 - Communicate through the configured database driver.
 - Execute SQL using database connections.
 
-The engine is not PostgreSQL itself.
-
-It is the Python-side object used to connect to PostgreSQL.
+Think of the Engine as a manager: it knows the URL and driver to use and manages reusable connections to PostgreSQL.
 
 ## 4.2 Create backend/app/db.py
 
@@ -473,9 +526,9 @@ from sqlalchemy import Engine, create_engine
 from app.config import settings
 ```
 
-- `Engine` is the SQLAlchemy engine type.
-- `create_engine` creates a database engine.
-- `settings` provides the configured database URL.
+- `Engine` is the type of the object returned by SQLAlchemy.
+- `create_engine` builds that object from a database URL.
+- `settings` contains the URL loaded in Section 3.
 
 ### Start without an engine
 
@@ -483,7 +536,7 @@ from app.config import settings
 _engine: Engine | None = None
 ```
 
-Initially, no engine exists.
+At application startup, no engine exists yet.
 
 The variable can contain either:
 
@@ -496,7 +549,7 @@ The variable can contain either:
 def get_engine() -> Engine | None:
 ```
 
-The function returns:
+`get_engine()` returns:
 
 - An Engine if database configuration exists.
 - None if database configuration is absent.
@@ -507,7 +560,7 @@ The function returns:
 global _engine
 ```
 
-This tells Python that the function uses the module-level `_engine`.
+This tells Python that the function will read and update `_engine`, which is stored outside the function.
 
 ### Create the engine only when necessary
 
@@ -515,7 +568,7 @@ This tells Python that the function uses the module-level `_engine`.
 if _engine is None and settings.database_url is not None:
 ```
 
-Both conditions must be true:
+The `and` means both conditions must be true:
 
 1. We have not created an engine.
 2. A database URL exists.
@@ -529,7 +582,7 @@ _engine = create_engine(
 )
 ```
 
-SQLAlchemy creates the engine using our database URL.
+SQLAlchemy creates and saves the shared engine using the configured URL.
 
 Finally:
 
@@ -537,11 +590,11 @@ Finally:
 return _engine
 ```
 
-The next call reuses the existing engine.
+Later calls reuse that same engine instead of creating another one.
 
 ## 4.4 What Is Lazy Creation?
 
-Lazy creation means waiting until a resource is needed before creating it.
+Lazy creation means “wait until it is needed.” The app can start and its modules can be imported without immediately connecting to PostgreSQL.
 
 Our application should be importable even when PostgreSQL is unavailable.
 
@@ -575,9 +628,7 @@ Our application should be importable even when PostgreSQL is unavailable.
 
 ### Important distinction
 
-`create_engine()` normally creates the Engine and configures its connection pool.
-
-It does not immediately open a database connection.
+`create_engine()` creates the SQLAlchemy Engine and prepares its connection pool. It does not normally open a database connection yet. The connection is opened when code asks for one:
 
 The actual connection is opened when code requests one:
 
@@ -585,7 +636,7 @@ The actual connection is opened when code requests one:
 engine.connect()
 ```
 
-This is important because unit tests should not need PostgreSQL just to import the application.
+This separation matters: unit tests can import the app without a running database. A real connection is needed only when `/readyz` runs its query.
 
 ## 4.5 Why pool_pre_ping=True?
 
@@ -593,7 +644,7 @@ This is important because unit tests should not need PostgreSQL just to import t
 pool_pre_ping=True
 ```
 
-SQLAlchemy uses a connection pool to reuse database connections.
+SQLAlchemy keeps a pool of connections so it can reuse them rather than opening a new one for every query.
 
 Imagine:
 
@@ -602,9 +653,9 @@ Imagine:
 3. The pool still contains a connection that was previously open.
 4. The application attempts to reuse it.
 
-`pool_pre_ping=True` checks pooled connections before handing them out.
+`pool_pre_ping=True` asks SQLAlchemy to check a pooled connection before reusing it.
 
-If a connection is stale, SQLAlchemy can discard it and establish a fresh one.
+If the connection is no longer usable, SQLAlchemy can discard it and open another one.
 
 This helps during database restarts.
 
@@ -614,7 +665,7 @@ This helps during database restarts.
 
 **File:** `backend/app/main.py`
 
-This is the central change in this lesson.
+This section connects the endpoint from Note 1 to the database.
 
 Previously, `/readyz` used a placeholder:
 
@@ -624,7 +675,7 @@ checks = {
 }
 ```
 
-Now it will execute a real database query.
+When a database URL is configured, `/readyz` will now send a small query to PostgreSQL.
 
 ## 5.1 Add Imports
 
@@ -636,7 +687,7 @@ from sqlalchemy import text
 from app.db import get_engine
 ```
 
-Keep the other imports and endpoints from Note 1.
+Keep the other imports and endpoints from Note 1; add these imports alongside them.
 
 Do not replace your existing `/health` and `/metrics` implementations.
 
@@ -704,9 +755,7 @@ if engine is None:
     checks["database"] = "skipped"
 ```
 
-This is our unit-test mode.
-
-No database URL exists, so we do not attempt a database connection.
+In this lesson, no URL means “database check skipped.” This lets unit tests run without PostgreSQL.
 
 ### Step 4 — Execute a real query
 
@@ -725,11 +774,7 @@ Breakdown:
 | `text("SELECT 1")` | Creates a SQL expression |
 | `conn.execute(...)` | Sends the query to PostgreSQL |
 
-`SELECT 1` is a tiny SQL query.
-
-It does not read or modify application data.
-
-It proves that PostgreSQL accepts the connection and successfully executes a query.
+`SELECT 1` is a small query that returns the number `1`. It does not change application data. If it succeeds, the API reached PostgreSQL and PostgreSQL ran a query.
 
 ### Step 5 — Record success or failure
 
@@ -746,9 +791,9 @@ except Exception:
     checks["database"] = "error"
 ```
 
-If the connection or query fails, the database check is marked as failed.
+If opening the connection or running the query raises an exception, the database check is marked as failed.
 
-In production, consider logging the exception while avoiding the exposure of database credentials.
+The response says only `"error"` rather than returning exception details that might expose internal information. A production service should also log useful diagnostic details securely.
 
 ### Step 6 — Calculate readiness
 
@@ -759,11 +804,13 @@ ready = all(
 )
 ```
 
-`all()` returns True only when every check meets the condition.
+`all()` returns `True` only if every check passes the condition:
 
-- `ok` is accepted.
-- `skipped` is accepted in this lesson's optional-database mode.
-- `error` is not accepted.
+- `ok` means the database query succeeded.
+- `skipped` is accepted here because the database is optional for local unit tests.
+- `error` makes the application not ready.
+
+This optional-database behavior is for this learning checkpoint. A production deployment that requires PostgreSQL should not treat a skipped database check as ready.
 
 ### Step 7 — Return the HTTP response
 
@@ -789,7 +836,7 @@ status_code=200 if ready else 503
 
 HTTP status: `200 OK`
 
-This keeps unit tests independent of PostgreSQL.
+The app is considered ready because this lesson allows it to run without a database. This is the mode used by unit tests.
 
 ### Mode 2 — PostgreSQL Is Working
 
@@ -819,7 +866,7 @@ The API successfully connected to PostgreSQL and executed `SELECT 1`.
 
 HTTP status: `503 Service Unavailable`
 
-The application cannot satisfy its database dependency.
+The app cannot reach a dependency it needs, so it reports that it is not ready to receive traffic.
 
 ## 5.5 Readiness Decision Diagram
 
@@ -856,7 +903,7 @@ The application cannot satisfy its database dependency.
 
 # 6. Verify Python Before Docker
 
-Run these commands from `backend/`:
+Before adding Docker, run the Python checks from `backend/`:
 
 ```powershell
 ruff check .
@@ -874,7 +921,7 @@ Responsibilities:
 | `mypy app` | Checks application types |
 | `pytest -v` | Runs tests |
 
-At this stage, the original six unit tests should still pass when `CF_DATABASE_URL` is not configured.
+At this stage, the tests that do not require PostgreSQL should pass when `CF_DATABASE_URL` is unset. If a check fails, fix it before moving on; Docker adds another layer to troubleshoot.
 
 ---
 
@@ -884,20 +931,18 @@ At this stage, the original six unit tests should still pass when `CF_DATABASE_U
 
 ## 7.1 Why Do We Need Docker?
 
-The API currently runs in your local Python environment.
+So far, the API runs directly in your local Python environment.
 
 That environment may differ from another developer's machine or a production server.
 
-Docker packages the application and its runtime dependencies into an image.
-
-The image can then be started as a container.
+Docker packages the application and the software it needs into an **image**. Starting that image creates a **container**.
 
 | Term | Meaning |
 |---|---|
 | Image | Packaged template containing the application and dependencies |
 | Container | Running instance of an image |
 
-For CloudForge, containerization is important because the platform will eventually deploy applications as containers in Kubernetes.
+For CloudForge, this is useful because the platform will eventually deploy applications as containers in Kubernetes.
 
 ## 7.2 Create backend/Dockerfile
 
@@ -953,7 +998,7 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
 
 ## 7.3 Understand the Multi-Stage Build
 
-We have two Docker build stages.
+This Dockerfile has two build stages: one to install the project, and another to create the smaller runtime image.
 
 ```text
                  DOCKER BUILD
@@ -989,13 +1034,7 @@ We have two Docker build stages.
 
 ### Why two stages?
 
-The builder stage installs the project.
-
-The runtime stage receives the installed application and dependencies.
-
-The final image does not need the full build environment.
-
-This keeps the runtime image cleaner and can reduce its size.
+The builder stage installs the project and its dependencies. The runtime stage copies in the installed files and application code, but not the builder's extra files. This keeps the final image focused on running the API.
 
 ## 7.4 Important Dockerfile Instructions
 
@@ -1021,9 +1060,7 @@ USER app
 
 Linux users have different permissions.
 
-Root has broad system permissions.
-
-The `app` user has fewer privileges.
+The root user has broad permissions. The `app` user has only the permissions it needs to run the API.
 
 Running the API as a non-root user follows the principle of least privilege.
 
@@ -1040,7 +1077,7 @@ Inside a container:
 - `127.0.0.1` means loopback inside that container.
 - `0.0.0.0` means listen on all available container network interfaces.
 
-We use `0.0.0.0` so Docker can forward incoming traffic to Uvicorn.
+Uvicorn must listen on the container's network interfaces for Docker's port forwarding to reach it. This does not mean the database or API should automatically be exposed to the public internet; host port bindings and network rules also matter.
 
 ## 7.7 Understand app.main:app
 
@@ -1054,7 +1091,7 @@ app.main:app
  +-------------- app Python package
 ```
 
-Uvicorn imports the `app` variable from `app/main.py`.
+Uvicorn imports the variable named `app` from the module `app.main` (the file `app/main.py`).
 
 ## 7.8 Docker HEALTHCHECK Versus /readyz
 
@@ -1080,7 +1117,7 @@ They have different responsibilities.
 | FastAPI `/health` | Basic application health endpoint |
 | FastAPI `/readyz` | Determines whether the application can satisfy its dependencies |
 
-Docker's health check does not automatically control Kubernetes traffic routing.
+Docker's health check reports the container's health to Docker. It does not automatically control Kubernetes traffic routing.
 
 Kubernetes has its own liveness and readiness probes, which we will study later.
 
@@ -1112,13 +1149,13 @@ check.ps1
 
 Docker sends a build context to the Docker builder.
 
-The build context is the set of files available to Docker during the build.
+The build context is the set of files Docker can use while building the image.
 
 We do not need local virtual environments, caches, Git history, tests, or local environment files in the production image.
 
-`.dockerignore` tells Docker which files to leave out of the build context.
+`.dockerignore` tells Docker which files to leave out. This can make builds faster and keep local-only files out of the image.
 
-Examples:
+For example:
 
 - `.venv/`: Local Python environment.
 - `__pycache__/`: Generated Python bytecode.
@@ -1134,7 +1171,7 @@ Examples:
 
 ## 9.1 Why Do We Need Docker Compose?
 
-We now have two services:
+The app now needs two services (programs that run together):
 
 1. PostgreSQL.
 2. CloudForge API.
@@ -1150,13 +1187,13 @@ However, we would need to manage:
 - Startup ordering.
 - Health checks.
 
-Docker Compose describes multiple services in one YAML file.
+Docker Compose describes both services, their network, ports, startup order, and storage in one YAML file. You can then start or stop the stack with one command.
 
 ## 9.2 Create docker-compose.yml
 
 Create this file in the repository root.
 
-Important: It belongs in `CloudForge/`, not `CloudForge/backend/`.
+The repository root is `C:\projects\CloudForge`, not `C:\projects\CloudForge\backend`.
 
 ```yaml
 services:
@@ -1200,7 +1237,9 @@ volumes:
   pgdata:
 ```
 
-**Security note:** These credentials are only for local development. Never reuse them for a publicly accessible or production database.
+**Development-only credentials:** `cloudforge:cloudforge` is a simple, disposable example for local development. Do not reuse it in production or put real credentials in a committed Compose file. Removing a secret in a later commit does not erase it from Git history.
+
+The current port mapping below does not explicitly restrict PostgreSQL to localhost. If this database should be reachable only from this computer, change the host mapping to `127.0.0.1:5432:5432` (explained in the next section). Secret scanning tools such as Gitleaks can help catch accidental commits, but they do not make committing real secrets safe. Later cloud deployments can use a secrets manager; Kubernetes can use Kubernetes Secrets and IRSA for AWS access instead of long-lived AWS keys. Those controls are not configured by this Compose example.
 
 ## 9.3 Understand the PostgreSQL Service
 
@@ -1209,7 +1248,7 @@ postgres:
   image: postgres:16-alpine
 ```
 
-This tells Compose to run PostgreSQL 16 using the Alpine image.
+This tells Compose to run PostgreSQL 16 using the Alpine image. Compose gives this service the name `postgres`, which the API will use as its database host.
 
 ### Initialize the database
 
@@ -1220,7 +1259,7 @@ environment:
   POSTGRES_DB: cloudforge
 ```
 
-These variables initialize:
+These environment variables initialize:
 
 - Database user.
 - Database password.
@@ -1239,7 +1278,16 @@ The format is:
 HOST_PORT:CONTAINER_PORT
 ```
 
-PostgreSQL's container port 5432 is reachable on host port 5432.
+This makes PostgreSQL's container port 5432 reachable through port 5432 on your computer.
+
+With the current `5432:5432` mapping, Docker may publish the port on all host network interfaces; it is not explicitly limited to localhost. For a local-only development database, use:
+
+```yaml
+ports:
+  - "127.0.0.1:5432:5432"
+```
+
+This restricts host access to this computer. Keep the credentials development-only either way.
 
 ### Persist database data
 
@@ -1248,9 +1296,9 @@ volumes:
   - pgdata:/var/lib/postgresql/data
 ```
 
-A named Docker volume stores PostgreSQL data outside the container's temporary writable layer.
+A named Docker volume stores PostgreSQL data separately from the container.
 
-This means database data survives when containers are stopped and removed.
+This means the data survives when you stop or remove the container. `docker compose down -v`, however, also removes the volume and its data.
 
 ### PostgreSQL health check
 
@@ -1266,7 +1314,7 @@ healthcheck:
 
 `pg_isready` checks whether PostgreSQL is accepting connections.
 
-Compose repeats this check until PostgreSQL becomes healthy or retries are exhausted.
+Compose repeats this check until PostgreSQL reports healthy or the retries run out. This checks that the database is accepting connections; it does not prove that every API operation works.
 
 ## 9.4 Understand the API Service
 
@@ -1276,7 +1324,7 @@ api:
     context: ./backend
 ```
 
-Compose builds the API image using the Dockerfile inside `backend/`.
+Compose builds the API image using `backend/Dockerfile`.
 
 ### Publish the API port
 
@@ -1285,7 +1333,9 @@ ports:
   - "8000:8000"
 ```
 
-The API's container port 8000 is published on host port 8000.
+The API's container port 8000 is published on port 8000 of your computer. This lets you open the API at `http://127.0.0.1:8000`.
+
+Like the database mapping, `8000:8000` is not explicitly limited to localhost. For local-only access, use `127.0.0.1:8000:8000`.
 
 ### Pass the database URL
 
@@ -1294,7 +1344,7 @@ environment:
   CF_DATABASE_URL: postgresql+psycopg://cloudforge:cloudforge@postgres:5432/cloudforge
 ```
 
-Break the URL into parts:
+Read the URL from left to right:
 
 ```text
 postgresql+psycopg://cloudforge:cloudforge@postgres:5432/cloudforge
@@ -1311,16 +1361,14 @@ postgresql+psycopg://cloudforge:cloudforge@postgres:5432/cloudforge
 
 ### Why is the hostname postgres, not localhost?
 
-Docker Compose creates an internal network.
-
-Services can communicate using their service names.
+Compose creates a private network for these services. Inside that network, each service can be reached by its Compose service name.
 
 Inside the API container:
 
 - `postgres` means the PostgreSQL container.
 - `localhost` means the API container itself.
 
-Therefore, the API uses `postgres` as its database hostname.
+Therefore, the API uses `postgres` as the database hostname. From PowerShell, outside the Compose network, use the published host port and `localhost` instead.
 
 ### Wait for PostgreSQL
 
@@ -1330,11 +1378,11 @@ depends_on:
     condition: service_healthy
 ```
 
-This tells Compose to wait for PostgreSQL's health check before starting the API.
+This tells Compose not to start the API until PostgreSQL passes its health check.
 
-It prevents the common startup race where the API starts before PostgreSQL is ready.
+It helps avoid a startup race: the API trying to connect before PostgreSQL is ready.
 
-However, PostgreSQL can fail after startup. That is why `/readyz` remains important.
+This only coordinates startup. PostgreSQL might fail later, so `/readyz` still needs to check the database when the API receives a readiness request.
 
 ## 9.5 Docker Compose Architecture
 
@@ -1369,7 +1417,7 @@ However, PostgreSQL can fail after startup. That is why `/readyz` remains import
                 PostgreSQL Data
 ```
 
-Important networking distinction:
+Remember which network address to use:
 
 | Where code runs | Database hostname |
 |---|---|
@@ -1380,7 +1428,7 @@ Important networking distinction:
 
 # 10. Build and Run the Stack
 
-Run this from the repository root:
+Run this from the repository root in PowerShell:
 
 ```powershell
 cd C:\projects\CloudForge
@@ -1388,19 +1436,11 @@ cd C:\projects\CloudForge
 docker compose up --build
 ```
 
-What happens?
-
-1. Compose reads `docker-compose.yml`.
-2. It pulls PostgreSQL if necessary.
-3. It starts PostgreSQL.
-4. It waits for the PostgreSQL health check.
-5. It builds the API image.
-6. It starts the API with `CF_DATABASE_URL`.
-7. FastAPI becomes accessible through port 8000.
+Compose reads `docker-compose.yml`, builds the API image if needed, and pulls the PostgreSQL image if it is not available locally. It then starts PostgreSQL, waits for its health check to pass, and starts the API with `CF_DATABASE_URL`. The API is available at `http://127.0.0.1:8000`.
 
 ## 10.1 Test the Endpoints
 
-Open another PowerShell window.
+Leave the first window running. Open a second PowerShell window to send requests to the API.
 
 ```powershell
 curl.exe http://127.0.0.1:8000/health
@@ -1423,13 +1463,13 @@ Expected readiness response:
 }
 ```
 
-The important result is:
+The important part of the response is:
 
 ```json
 "database": "ok"
 ```
 
-The API has now connected to PostgreSQL and executed `SELECT 1`.
+This confirms that `/readyz` connected to PostgreSQL and ran `SELECT 1`.
 
 ## 10.2 Verify the Container User
 
@@ -1443,7 +1483,7 @@ Expected output:
 app
 ```
 
-This proves that the API container is running as the non-root user.
+This confirms the API process is running as the non-root user named `app`.
 
 ## 10.3 Verify Docker Health Status
 
@@ -1451,9 +1491,9 @@ This proves that the API container is running as the non-root user.
 docker compose ps
 ```
 
-Check the STATUS column.
+Look at the `STATUS` column.
 
-After the health check runs successfully, the API should show `healthy`.
+After Docker's health check succeeds, the API should show `healthy`.
 
 PostgreSQL should also show `healthy`.
 
@@ -1469,11 +1509,13 @@ PostgreSQL:
 docker compose logs postgres
 ```
 
-Follow logs continuously:
+To follow logs as they arrive, run:
 
 ```powershell
 docker compose logs -f
 ```
+
+Press `Ctrl+C` to stop following logs. This does not stop the containers.
 
 ## 10.5 Stop the Stack
 
@@ -1487,7 +1529,7 @@ This stops and removes:
 - PostgreSQL container.
 - Compose network.
 
-It keeps the named `pgdata` volume.
+It keeps the named `pgdata` volume, so your database data remains.
 
 To delete the database volume too:
 
@@ -1512,16 +1554,12 @@ The distinction is important.
 | Unit/API tests | No |
 | Integration test | Yes |
 
-## 11.1 Update backend/tests/test_health.py
+## 11.1 Add Tests to backend/tests/test_health.py
 
-Keep the original six tests.
-
-Add these six tests to the same file.
+Keep the six tests from Note 1 and add these six tests to `test_health.py`:
 
 ```python
 def test_health_counter_increments():
-    import re
-
     def get_counter_value() -> float:
         response = client.get("/metrics")
         assert response.status_code == 200
@@ -1543,21 +1581,18 @@ def test_health_counter_increments():
 
 def test_openapi_docs_available():
     response = client.get("/docs")
-
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
 
 
 def test_openapi_json_available():
     response = client.get("/openapi.json")
-
     assert response.status_code == 200
     assert response.json()["info"]["title"] == "CloudForge API"
 
 
 def test_unknown_route_returns_404():
     response = client.get("/this-does-not-exist")
-
     assert response.status_code == 404
 
 
@@ -1568,14 +1603,8 @@ def test_readyz_returns_503_when_database_check_fails(monkeypatch):
         def connect(self):
             raise RuntimeError("simulated database failure")
 
-    monkeypatch.setattr(
-        main_module,
-        "get_engine",
-        lambda: BrokenEngine(),
-    )
-
+    monkeypatch.setattr(main_module, "get_engine", lambda: BrokenEngine())
     response = client.get("/readyz")
-
     assert response.status_code == 503
     assert response.json()["status"] == "not_ready"
     assert response.json()["checks"]["database"] == "error"
@@ -1584,42 +1613,13 @@ def test_readyz_returns_503_when_database_check_fails(monkeypatch):
 def test_readyz_skipped_when_no_database_configured(monkeypatch):
     from app import main as main_module
 
-    monkeypatch.setattr(
-        main_module,
-        "get_engine",
-        lambda: None,
-    )
-
+    monkeypatch.setattr(main_module, "get_engine", lambda: None)
     response = client.get("/readyz")
-
     assert response.status_code == 200
     assert response.json()["checks"]["database"] == "skipped"
 ```
 
-Note: Remove the unused `import re` from the first test if you keep this exact version without using regular expressions. The test itself can be simplified to:
-
-```python
-def test_health_counter_increments():
-    def get_counter_value() -> float:
-        response = client.get("/metrics")
-        assert response.status_code == 200
-
-        for line in response.text.splitlines():
-            if line.startswith("cloudforge_health_checks_total "):
-                return float(line.split()[-1])
-
-        raise AssertionError("Health metric not found")
-
-    before = get_counter_value()
-
-    client.get("/health")
-
-    after = get_counter_value()
-
-    assert after > before
-```
-
-Use the simplified version in the final file.
+Each test checks one behavior. The final two replace `get_engine()` temporarily so they can check the failure and no-database paths without changing a real database.
 
 ## 11.2 What Are We Testing?
 
@@ -1634,7 +1634,7 @@ Use the simplified version in the final file.
 
 ## 11.3 What Is monkeypatch?
 
-`monkeypatch` is a pytest fixture that temporarily changes a function or value during a test.
+`monkeypatch` is a pytest fixture that temporarily replaces a function or value for one test.
 
 Example:
 
@@ -1648,11 +1648,9 @@ monkeypatch.setattr(
 
 This replaces `main_module.get_engine` with a small function that returns `None`.
 
-Pytest restores the original function after the test finishes.
+Pytest restores the original function after the test finishes, so the change does not leak into other tests.
 
-Why is this useful?
-
-We can test both success and failure paths without needing to stop PostgreSQL or break a real connection.
+This lets us test failure and no-database behavior without stopping PostgreSQL or breaking a real connection.
 
 ---
 
@@ -1660,9 +1658,11 @@ We can test both success and failure paths without needing to stop PostgreSQL or
 
 **File:** `backend/tests/test_integration.py`
 
-Create this file:
+Create this file. It is marked as an integration test because it needs a real PostgreSQL service:
 
 ```python
+import os
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -1671,6 +1671,9 @@ from app.main import app
 
 @pytest.mark.integration
 def test_readyz_with_real_database():
+    if not os.getenv("CF_DATABASE_URL"):
+        pytest.skip("CF_DATABASE_URL not set — integration test skipped")
+
     client = TestClient(app)
 
     response = client.get("/readyz")
@@ -1691,7 +1694,7 @@ def test_readyz_with_real_database():
 @pytest.mark.integration
 ```
 
-This identifies the test as one requiring an external service.
+This labels the test as requiring PostgreSQL.
 
 We can select it using:
 
@@ -1705,7 +1708,7 @@ pytest -m integration
 client = TestClient(app)
 ```
 
-This calls FastAPI in-process.
+This sends requests to FastAPI in-process; it does not start a separate API server.
 
 ### Call readiness
 
@@ -1721,15 +1724,15 @@ This executes the real database readiness logic.
 assert body["checks"]["database"] == "ok"
 ```
 
-The key difference from our unit tests is that this test expects PostgreSQL to be available.
+Unlike the unit tests, this test expects a reachable PostgreSQL database and verifies that the API really runs its query.
 
 ### Important: Configure Before Import
 
-Our settings object is created when `app.config` is imported.
+The settings object is created when `app.config` is first imported. The test imports the application before the test function runs.
 
-Therefore, `CF_DATABASE_URL` must be set before starting pytest.
+Therefore, set `CF_DATABASE_URL` before starting pytest, not after pytest has started. If the variable is missing, this example skips the integration test.
 
-The integration test should not merely check whether an environment variable exists. It should verify the real database interaction through `/readyz`.
+Checking the variable only decides whether to skip. The actual test still verifies the database by calling `/readyz` and expecting `"database": "ok"`.
 
 ---
 
@@ -1737,7 +1740,7 @@ The integration test should not merely check whether an environment variable exi
 
 ## 13.1 Unit Tests Only — No Database Required
 
-Run from `backend/`:
+Run from `C:\projects\CloudForge\backend`:
 
 ```powershell
 pytest -v -m "not integration"
@@ -1749,17 +1752,17 @@ Expected:
 12 passed, 1 deselected
 ```
 
-Why?
+There are 12 unit/API tests in this example. The integration test is excluded by the marker:
 
 - Six original tests.
 - Six additional tests.
 - One integration test is deselected.
 
-These tests should not require Docker or PostgreSQL.
+These tests should not need Docker or PostgreSQL.
 
 ## 13.2 Integration Test — Real PostgreSQL Required
 
-First, start the services from the repository root:
+First, start the services from the repository root in one PowerShell window:
 
 ```powershell
 cd C:\projects\CloudForge
@@ -1767,19 +1770,19 @@ cd C:\projects\CloudForge
 docker compose up -d
 ```
 
-Wait until PostgreSQL is healthy:
+Check that PostgreSQL is healthy:
 
 ```powershell
 docker compose ps
 ```
 
-Open PowerShell and navigate to `backend/`:
+In a second PowerShell window, go to the backend directory:
 
 ```powershell
 cd C:\projects\CloudForge\backend
 ```
 
-Set the host-side database URL:
+Set the database URL for this PowerShell session. Because pytest runs on Windows, use `localhost`:
 
 ```powershell
 $env:CF_DATABASE_URL = "postgresql+psycopg://cloudforge:cloudforge@localhost:5432/cloudforge"
@@ -1797,13 +1800,13 @@ Expected:
 1 passed
 ```
 
-Remove the environment variable:
+When the test is finished, remove the variable from this PowerShell session:
 
 ```powershell
 Remove-Item Env:CF_DATABASE_URL
 ```
 
-Stop Compose from the repository root:
+Then stop Compose from the repository root:
 
 ```powershell
 cd C:\projects\CloudForge
@@ -1813,9 +1816,9 @@ docker compose down
 
 ### Why localhost here?
 
-The integration test runs on your Windows host, not inside the API container.
+The integration test runs in the Python process started from PowerShell, not inside the API container.
 
-Docker Compose publishes PostgreSQL's port 5432 to the host.
+Compose publishes PostgreSQL's container port 5432 to your computer.
 
 Therefore:
 
@@ -1831,7 +1834,7 @@ PostgreSQL container
 
 ## 13.3 Run All Tests With PostgreSQL Available
 
-Start Docker Compose:
+Start Docker Compose from the repository root:
 
 ```powershell
 cd C:\projects\CloudForge
@@ -1839,19 +1842,19 @@ cd C:\projects\CloudForge
 docker compose up -d
 ```
 
-Navigate to backend:
+In the same PowerShell window, go to `backend`:
 
 ```powershell
 cd backend
 ```
 
-Set the database URL:
+Set the host-side database URL before running pytest:
 
 ```powershell
 $env:CF_DATABASE_URL = "postgresql+psycopg://cloudforge:cloudforge@localhost:5432/cloudforge"
 ```
 
-Run everything:
+Run both the unit and integration tests:
 
 ```powershell
 pytest -v
@@ -1879,7 +1882,7 @@ docker compose down
 
 **File:** `backend/check.ps1`
 
-Replace the existing script with:
+Create or update `backend/check.ps1` with:
 
 ```powershell
 $ErrorActionPreference = "Stop"
@@ -1899,7 +1902,7 @@ pytest -v -m "not integration"
 Write-Host "`nAll checks passed." -ForegroundColor Green
 ```
 
-Run it from `backend/`:
+Run it from the backend directory:
 
 ```powershell
 .\check.ps1
@@ -1907,13 +1910,13 @@ Run it from `backend/`:
 
 ## 14.1 Why Does Local Ruff Format, but CI Only Checks?
 
-Locally, we want to fix formatting:
+On your computer, these commands can fix issues:
 
 ```powershell
 ruff format .
 ```
 
-In CI, we want to verify formatting without modifying files:
+In CI, the commands only check the code; they do not edit files:
 
 ```powershell
 ruff format --check .
@@ -1950,15 +1953,15 @@ Responsibilities:
         Verify committed code
 ```
 
-CI should run unit tests without requiring PostgreSQL.
+CI runs the unit tests without requiring PostgreSQL, which keeps the build independent of a database service.
 
-The integration test is executed locally with Docker Compose at this checkpoint.
+At this checkpoint, run the integration test locally with Docker Compose as shown in Section 13.
 
 ---
 
 # 15. Understand the Final Project Structure
 
-After completing this lesson, your project should look approximately like this:
+After this lesson, the relevant files should look approximately like this:
 
 ```text
 CloudForge/
@@ -2002,9 +2005,9 @@ CloudForge/
 +-- .gitignore
 ```
 
-Some files, such as `ci.yml`, `README.md`, and `.gitignore`, were created in Note 1.
+Files such as `ci.yml`, `README.md`, and `.gitignore` came from Note 1.
 
-Do not recreate them unnecessarily.
+Keep existing files that are not part of this lesson; do not recreate or overwrite them unnecessarily.
 
 ---
 
@@ -2016,19 +2019,21 @@ From the repository root:
 cd C:\projects\CloudForge
 ```
 
-Stage the changes:
+Stage only the files you intend to include. For example:
 
 ```powershell
-git add -A
+git add backend/app/config.py backend/app/db.py backend/app/main.py backend/tests/test_health.py backend/tests/test_integration.py backend/pyproject.toml backend/Dockerfile backend/.dockerignore backend/check.ps1 docker-compose.yml docs/notes/note2.md
 ```
 
-Inspect what will be committed:
+Review the staged file list and changes before committing:
 
 ```powershell
 git status
+git diff --cached --stat
+git diff --cached
 ```
 
-Check that local-only files are not staged:
+Do not stage local-only files or real secrets:
 
 - `.venv/`
 - `__pycache__/`
@@ -2037,7 +2042,7 @@ Check that local-only files are not staged:
 - Database files.
 - Local secrets.
 
-Commit:
+When the staged changes look right, commit:
 
 ```powershell
 git commit -m "feat(backend): Postgres integration and containerized stack"
@@ -2051,26 +2056,27 @@ git push
 
 GitHub Actions should execute the CI workflow.
 
-Open the repository's Actions tab and verify that the workflow is green.
+Open the repository's Actions tab and confirm that the workflow passes.
 
 ---
 
 # 17. Common Problems and Solutions
 
-| Problem | What to check |
+| Problem | First thing to check |
 |---|---|
-| `ModuleNotFoundError: No module named 'sqlalchemy'` | Reinstall dependencies from `backend/` |
-| `ModuleNotFoundError: No module named 'psycopg'` | Check that `psycopg[binary]` installed correctly |
-| `/readyz` says `skipped` in Docker | Check `CF_DATABASE_URL` on the API service |
-| `/readyz` says `error` in Docker | Check PostgreSQL health, URL, credentials, and hostname |
-| Connection refused on `localhost:5432` | Check that Compose is running and port 5432 is published |
-| API cannot resolve hostname `postgres` | Check that both services share the Compose network |
-| Docker Compose cannot find a file | Run the command from the repository root |
-| API container exits immediately | Inspect `docker compose logs api` |
-| PostgreSQL container exits | Inspect `docker compose logs postgres` |
-| Container runs as root | Check that the Dockerfile contains `USER app` |
-| Integration test is skipped or fails | Check environment variable and PostgreSQL availability |
-| Ruff reports formatting errors | Run `ruff format .` |
+| `ModuleNotFoundError: No module named 'sqlalchemy'` | From `backend/`, reinstall with `pip install -e ".[dev]"`. |
+| `ModuleNotFoundError: No module named 'psycopg'` | Check the install output for `psycopg[binary]`. |
+| `/readyz` says `skipped` in Docker | Check that the API service has `CF_DATABASE_URL` in `docker-compose.yml`. |
+| `/readyz` says `error` in Docker | Check `docker compose ps`, the database logs, the URL, and the `postgres` hostname. |
+| Connection refused on `localhost:5432` | Check that Compose is running and PostgreSQL's port is published. |
+| API cannot resolve hostname `postgres` | Use `postgres` only from a service on the Compose network; host-side tests use `localhost`. |
+| Docker Compose cannot find its file | Run the Compose command from the repository root. |
+| API container exits immediately | Run `docker compose logs api` and read the first error. |
+| PostgreSQL container exits | Run `docker compose logs postgres` and read the first error. |
+| Container runs as root | Check that the Dockerfile includes `USER app`. |
+| Integration test is skipped | Set `CF_DATABASE_URL` before starting pytest. |
+| Integration test fails | Check that PostgreSQL is healthy and reachable at the URL you set. |
+| Ruff reports formatting errors | From `backend/`, run `ruff format .`. |
 
 Useful commands:
 
@@ -2179,7 +2185,7 @@ docker compose exec api whoami
 14. Pytest monkeypatching.
 15. Automated quality checks in CI.
 
-These are common building blocks in production backend services and containerized platforms.
+These are foundational ideas used in backend services and containerized platforms.
 
 ---
 
@@ -2187,59 +2193,49 @@ These are common building blocks in production backend services and containerize
 
 Try answering these without looking at the answers.
 
-1. Why did we add SQLAlchemy?
-2. What is Psycopg's responsibility?
-3. Why should the database URL come from an environment variable?
-4. What does `env_prefix="CF_"` do?
-5. What does `str | None = None` mean?
-6. What is a SQLAlchemy Engine?
-7. What does lazy engine creation mean?
-8. Why should importing the application not require PostgreSQL?
-9. What does `pool_pre_ping=True` protect us from?
-10. What does `SELECT 1` prove?
-11. Why does `/readyz` return HTTP 503 when the database check fails?
-12. What is the difference between a Docker image and a container?
-13. Why do we use a multi-stage Docker build?
-14. Why does the container run as `app` instead of root?
-15. Why does Uvicorn listen on `0.0.0.0` inside the container?
-16. What does `.dockerignore` do?
-17. Why does the API use hostname `postgres` inside Compose?
-18. Why does a host-side integration test use `localhost`?
-19. What is a named volume?
-20. Why do we need `pgdata`?
-21. What is the difference between a unit test and an integration test?
-22. What does monkeypatch do?
-23. Why must `CF_DATABASE_URL` be configured before pytest imports the application?
-24. Why does CI run unit tests without PostgreSQL?
-25. Why does local Ruff format code while CI only checks formatting?
+1. What does SQLAlchemy do, and what does Psycopg do?
+2. Why should the database URL come from the environment instead of being hardcoded?
+3. What does `env_prefix="CF_"` do?
+4. What does `str | None = None` mean?
+5. What is a SQLAlchemy Engine, and when does this app create one?
+6. Why can importing the app work without PostgreSQL?
+7. What does `pool_pre_ping=True` help detect?
+8. What does the `SELECT 1` query verify?
+9. Why does `/readyz` return HTTP 503 when the database check fails?
+10. What is the difference between a Docker image and a container?
+11. Why use a multi-stage Docker build and a non-root user?
+12. What does `.dockerignore` do?
+13. Why does the API use hostname `postgres` inside Compose but `localhost` for host-side tests?
+14. What are a Docker network and a named volume used for?
+15. What is the difference between a unit test and an integration test?
+16. What does pytest's `monkeypatch` fixture do?
+17. Why must `CF_DATABASE_URL` be set before pytest starts?
+18. Why can the database check be skipped in unit tests?
+19. Why does CI run unit tests without PostgreSQL?
+20. Why does local Ruff format files while CI only checks formatting?
 
 ## Answers
 
-1. To manage database engines, connections, and SQL execution from Python.
-2. To provide the PostgreSQL driver that communicates with the database server.
-3. So each environment can supply its own configuration without hardcoding credentials or addresses.
-4. It maps settings such as `database_url` to environment variables such as `CF_DATABASE_URL`.
-5. The value can be a string or None; its default is None.
-6. The SQLAlchemy object that manages database connectivity and connection pooling.
-7. Create the engine only when the application needs it.
-8. Unit tests should be able to import and test the application without requiring an external database.
-9. It detects stale pooled connections before they are reused.
-10. It proves that the database accepted the connection and successfully executed a simple query.
-11. Because the application cannot satisfy its database dependency and should not receive normal traffic.
-12. An image is a packaged template; a container is a running instance of that image.
-13. To keep build-time tooling out of the final runtime image.
-14. To reduce privileges and follow least-privilege security practices.
-15. So traffic can reach the service through its container network interface and Docker port mapping.
-16. It excludes unnecessary files from Docker's build context.
-17. Compose resolves service names through its internal DNS.
-18. The test runs on the host, where Compose publishes PostgreSQL's port.
-19. A Docker-managed storage location that exists independently of a container.
-20. To preserve PostgreSQL data when containers are stopped or removed.
-21. A unit test does not require the real external service; an integration test verifies communication with it.
-22. It temporarily replaces a function or value during a test and restores it afterward.
-23. Because the settings object is created when the application configuration module is imported.
-24. To keep CI fast and independent of external infrastructure.
-25. Developers can fix formatting locally; CI should verify committed code without changing it.
+1. SQLAlchemy manages database engines and connections; Psycopg is the driver that speaks PostgreSQL's protocol.
+2. Each environment can supply its own URL without placing real credentials in application code.
+3. It maps fields such as `database_url` to names such as `CF_DATABASE_URL`.
+4. The value may be a string or `None`, and `None` is the default.
+5. The Engine manages database connectivity. This app creates it the first time `get_engine()` is called and a URL is configured.
+6. Creating the Engine is lazy, so importing the application does not immediately connect to PostgreSQL.
+7. It helps SQLAlchemy detect a stale connection before reusing it.
+8. It verifies that the API can connect to PostgreSQL and execute a query.
+9. HTTP 503 tells callers the API is not ready to handle work that depends on the database.
+10. An image is the packaged template; a container is a running instance of that image.
+11. Multiple stages keep build files out of the runtime image; a non-root user has fewer permissions.
+12. It keeps selected files out of the Docker build context.
+13. `postgres` is the service name on the Compose network; `localhost` is the host machine for tests started from PowerShell.
+14. The network lets containers communicate; the volume keeps database files when the container is removed.
+15. Unit tests check behavior without the real database; the integration test checks the real connection.
+16. It temporarily replaces a function or value during a test and restores it afterward.
+17. The settings object reads the environment when its module is imported.
+18. Skipping the database lets unit tests run without an external service. Production readiness may need stricter rules.
+19. It keeps CI independent of PostgreSQL and makes the fast checks easier to run.
+20. Developers can fix formatting locally; CI checks formatting without changing files.
 
 ---
 
@@ -2255,11 +2251,11 @@ We updated `/readyz` to execute `SELECT 1`.
 
 If no database URL exists, the database check is skipped. If PostgreSQL is available, it returns `ok`. If the connection or query fails, readiness returns HTTP 503.
 
-Next, we created a multi-stage Dockerfile that installs the application and runs it as a non-root user.
+We then created a multi-stage Dockerfile that installs the application and runs it as a non-root user.
 
 Docker Compose starts the API and PostgreSQL together, waits for PostgreSQL to become healthy, and preserves database data in a named volume.
 
-Finally, we added tests for the new behaviours and separated unit tests from the real-database integration test.
+Finally, we added unit tests and a real-database integration test, then separated the two so the unit tests can run without PostgreSQL.
 
 ## Remember the Entire Connection
 
@@ -2312,28 +2308,22 @@ Finally, we added tests for the new behaviours and separated unit tests from the
              Verified Backend
 ```
 
-**The complete flow:**
+**Two flows to remember:**
 
-`CF_DATABASE_URL → Pydantic Settings → SQLAlchemy → Psycopg → PostgreSQL → /readyz → Docker Compose → Pytest → GitHub Actions`
+- **A readiness request:** Compose supplies `CF_DATABASE_URL` to the API container → Pydantic Settings loads it → SQLAlchemy uses Psycopg to reach PostgreSQL → `/readyz` reports `ok` or `error`.
+- **Verification:** Unit tests check the API without PostgreSQL; the integration test checks the real database connection; CI runs the automated code checks.
 
 ---
 
 # 21. Save and Verify the Note
 
-Save this file as:
+This note is saved at:
 
 ```text
 C:\projects\CloudForge\docs\notes\note2.md
 ```
 
-Use UTF-8 encoding without BOM.
-
-In VS Code:
-
-1. Open `note2.md`.
-2. Click the encoding indicator in the bottom-right corner.
-3. Select Save with Encoding.
-4. Choose UTF-8.
+Keep it saved as UTF-8. In VS Code, use the encoding indicator at the bottom-right and choose **Save with Encoding → UTF-8** if needed.
 
 ## Final Sanity Checks
 
