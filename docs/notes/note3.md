@@ -1,301 +1,325 @@
-# NOTE 3 — CLOUDFORGE: DEPLOYING THE PLATFORM TO KUBERNETES WITH HELM
-#
-# Project: CloudForge
-# Environment: Windows + PowerShell + Docker Desktop + kind + kubectl + Helm
-# Project path: C:\projects\CloudForge
-#
-# Goal:
-# Deploy the CloudForge API and PostgreSQL database inside Kubernetes.
-#
-# By the end of this checkpoint:
-#   1. We will understand Helm charts.
-#   2. We will create the CloudForge Helm chart.
-#   3. We will deploy PostgreSQL using a StatefulSet.
-#   4. We will deploy the FastAPI application using a Deployment.
-#   5. We will connect the API to PostgreSQL using Kubernetes DNS.
-#   6. We will expose the API through ingress-nginx.
-#   7. We will verify that the entire system works.
-#
-# IMPORTANT:
-# The commands in this note are PowerShell commands, not Linux Bash.
-# We use PowerShell because the development environment is Windows.
-# The note itself is written in Markdown.
+# Note 3 — CloudForge: Kubernetes, Helm, and Taskfile Automation
 
+> **Purpose:** Deploy the CloudForge API and PostgreSQL inside Kubernetes, expose them through ingress-nginx, and automate the whole local workflow with a Taskfile.
+>
+> **Environment:** Windows + PowerShell + Docker Desktop + kind + kubectl + Helm + Task
+>
+> **Project path:** `C:\projects\CloudForge`
+>
+> **How to use this note:** Follow the parts in order. Run the PowerShell commands from the directory shown. The YAML examples match the files in this repository, so they can be copied directly into the chart. The final part contains revision questions and a short summary.
 
-# ============================================================
-# 1. UNDERSTANDING WHAT WE ARE BUILDING
-# ============================================================
+## What this note covers
 
-# Previously:
-#
-# CloudForge API       -> Docker Compose
-# PostgreSQL           -> Docker Compose
-# Sample application   -> Kubernetes
-#
-# Now:
-#
-# CloudForge API       -> Kubernetes
-# PostgreSQL           -> Kubernetes
-# Sample application   -> Kubernetes
-#
-# We are moving the CloudForge platform itself into Kubernetes.
+By the end of this checkpoint we will understand and verify:
 
+1. What Helm is and why CloudForge uses it.
+2. How the CloudForge Helm chart is structured.
+3. How PostgreSQL runs as a StatefulSet with persistent storage.
+4. How the FastAPI application runs as a Deployment.
+5. How the API reaches PostgreSQL through Kubernetes DNS.
+6. How ingress-nginx routes traffic to the API and the sample app.
+7. How to verify the whole system with `task e2e`.
+8. How Task's `status:` checks make `task up` idempotent.
+9. How to test and troubleshoot each Taskfile task in isolation.
+10. Why the original `findstr /x` check failed on Windows, and what replaced it.
 
-# OUR TARGET ARCHITECTURE
-#
-#                    Browser / curl
-#                          |
-#                          |
-#                 cloudforge.localhost
-#                          |
-#                          v
-#                  ingress-nginx
-#                          |
-#                          v
-#                 cloudforge-api Service
-#                          |
-#                          v
-#                  CloudForge API Pod
-#                    FastAPI :8000
-#                          |
-#                          |
-#                 CF_DATABASE_URL
-#                          |
-#                          v
-#               cloudforge-postgres Service
-#                          |
-#                          v
-#                 PostgreSQL StatefulSet
-#                          |
-#                          v
-#                   Persistent Volume
-#
-#
-# IMPORTANT CONCEPT:
-#
-# Kubernetes Services provide stable network addresses.
-#
-# Pods can be destroyed and recreated. Their IP addresses can change.
-# A Service gives other applications a stable name to connect to.
-#
-# Therefore, our API does not connect to a hardcoded Pod IP.
-# It connects to:
-#
-#       cloudforge-postgres
-#
-# Kubernetes DNS resolves that name to the PostgreSQL Service.
+## Table of contents
 
+**Part I — Kubernetes and Helm**
 
-# ============================================================
-# 2. WHAT IS HELM?
-# ============================================================
+1. Understanding what we are building
+2. What is Helm?
+3. Understanding the two Helm charts
+4. Required CloudForge chart directory structure
+5. Create the CloudForge chart directories
+6. File 1 — `Chart.yaml`
+7. File 2 — `values.yaml`
+8. File 3 — `.helmignore`
+9. File 4 — `templates/_helpers.tpl`
+10. File 5 — `templates/serviceaccount.yaml`
+11. File 6 — `templates/postgres-secret.yaml`
+12. File 7 — `templates/postgres-service.yaml`
+13. File 8 — `templates/postgres-statefulset.yaml`
+14. File 9 — `templates/api-deployment.yaml`
+15. File 10 — `templates/api-service.yaml`
+16. File 11 — `templates/ingress.yaml`
+17. Verify the chart files
+18. Check the `app-template` chart
+19. Build the Docker image
+20. Load the image into kind
+21. Lint the Helm charts
+22. Render the Helm templates
+23. Install the CloudForge chart
+24. Check the Kubernetes Pods
+25. Watch Pod startup
+26. Troubleshooting the Helm deployment
+27. Test the API through Ingress
+28. Test database connectivity
+29. Test Swagger documentation
+30. Understanding the complete request flow
+31. Why we use different Kubernetes resources
+32. Checkpoint D — completion checklist
+33. What we have achieved
+34. Running the project with Task
+35. Revision questions — Helm and Kubernetes
 
-# Helm is a package manager for Kubernetes.
-#
-# Without Helm, we would manually maintain many Kubernetes YAML files:
-#
-#   - Deployment
-#   - Service
-#   - StatefulSet
-#   - Secret
-#   - Ingress
-#   - ServiceAccount
-#
-# Helm groups these files into a package called a CHART.
-#
-# A Helm chart contains:
-#
-#   Chart.yaml       -> Chart information
-#   values.yaml      -> Configuration values
-#   templates/       -> Kubernetes YAML templates
-#
-# Think of it this way:
-#
-# Kubernetes YAML files = individual instructions
-# Helm chart           = organized package of instructions
-# Helm install         = deploy that package to Kubernetes
-#
-# A Helm chart makes deployments easier to configure, repeat,
-# upgrade, and maintain.
+**Part II — Taskfile automation**
 
+36. How Task's `status:` check works
+37. Testing the Taskfile in isolation
+38. Troubleshooting the Taskfile
+39. The complete `task up` timeline
+40. The annotated Taskfile
+41. Revision questions — Taskfile and the findstr bug
+42. What we learned from the findstr bug
+43. One-minute summary
 
-# ============================================================
-# 3. UNDERSTANDING THE TWO HELM CHARTS
-# ============================================================
+---
 
-# CloudForge has two different charts:
-#
-# platform/charts/app-template/
-#       Template for tenant applications.
-#
-# platform/charts/cloudforge/
-#       Deploys the CloudForge control plane itself.
-#
-# These are different responsibilities.
-#
-# app-template:
-#       Used to deploy applications managed by CloudForge.
-#
-# cloudforge:
-#       Used to deploy CloudForge's own API and database.
-#
-# DO NOT MIX THEIR TEMPLATE FILES.
-#
-# For example:
-#
-# api-deployment.yaml belongs in cloudforge/templates/
-# postgres-statefulset.yaml belongs in cloudforge/templates/
-#
-# They do not belong in app-template/templates/.
+# Part I — Kubernetes and Helm
 
+## 1. Understanding what we are building
 
-# ============================================================
-# 4. REQUIRED CLOUD FORGE CHART DIRECTORY STRUCTURE
-# ============================================================
+In the earlier checkpoints the system was split across two environments:
 
-# From:
-#
-# C:\projects\CloudForge
-#
-# The target structure is:
-#
-# platform/
-#   charts/
-#     app-template/
-#       Chart.yaml
-#       values.yaml
-#       .helmignore
-#       templates/
-#         _helpers.tpl
-#         deployment.yaml
-#         ingress.yaml
-#         limitrange.yaml
-#         networkpolicy.yaml
-#         resourcequota.yaml
-#         service.yaml
-#         serviceaccount.yaml
-#
-#     cloudforge/
-#       Chart.yaml
-#       values.yaml
-#       .helmignore
-#       templates/
-#         _helpers.tpl
-#         serviceaccount.yaml
-#         postgres-secret.yaml
-#         postgres-service.yaml
-#         postgres-statefulset.yaml
-#         api-deployment.yaml
-#         api-service.yaml
-#         ingress.yaml
-#
-#
-# CLOUD FORGE CHART FILE COUNT:
-#
-# Root:
-#   Chart.yaml
-#   values.yaml
-#   .helmignore
-#
-# Templates:
-#   8 files
-#
-# Total:
-#   11 files
-#
-# NOTE:
-# _helpers.tpl must be inside templates/.
-# This is important because Helm loads template files from that folder.
+| Component | Before this checkpoint | After this checkpoint |
+|---|---|---|
+| CloudForge API | Docker Compose | Kubernetes |
+| PostgreSQL | Docker Compose | Kubernetes |
+| Sample application | Kubernetes | Kubernetes |
 
+This checkpoint moves the CloudForge platform itself into Kubernetes. The application code does not change. The deployment mechanism changes.
 
-# ============================================================
-# 5. CREATE THE CLOUD FORGE CHART DIRECTORIES
-# ============================================================
+### The target architecture
 
-# Open PowerShell.
-#
-# Go to the project root:
+```text
+                    Browser / curl
+                          |
+                          v
+                 cloudforge.localhost
+                          |
+                          v
+                    ingress-nginx
+                          |
+                          v
+                cloudforge-api Service
+                          |
+                          v
+                  CloudForge API Pod
+                     FastAPI :8000
+                          |
+                          | CF_DATABASE_URL
+                          v
+              cloudforge-postgres Service
+                          |
+                          v
+                PostgreSQL StatefulSet
+                          |
+                          v
+                   Persistent Volume
+```
 
+### Why Kubernetes Services matter
+
+Kubernetes Pods are disposable. A Pod can be destroyed and recreated, and its IP address can change. A **Service** gives other applications a stable name and address.
+
+The API therefore does not connect to a hardcoded Pod IP. It connects to:
+
+```text
+cloudforge-postgres
+```
+
+Kubernetes DNS resolves that Service name to the PostgreSQL Pods that are currently ready.
+
+---
+
+## 2. What is Helm?
+
+Helm is a package manager for Kubernetes.
+
+Without Helm, every Kubernetes resource would be maintained as a separate YAML file:
+
+- Deployment
+- Service
+- StatefulSet
+- Secret
+- Ingress
+- ServiceAccount
+
+Helm groups those files into a package called a **chart**.
+
+### What is inside a chart?
+
+| Path | Purpose |
+|---|---|
+| `Chart.yaml` | Chart metadata: name, version, application version. |
+| `values.yaml` | Configurable values used by the templates. |
+| `templates/` | Kubernetes YAML templates with Helm placeholders. |
+| `.helmignore` | Files Helm should exclude when packaging the chart. |
+
+Think of it this way:
+
+```text
+Kubernetes YAML files  = individual instructions
+Helm chart             = organized package of instructions
+Helm install/upgrade   = deploy that package to Kubernetes
+```
+
+A chart makes deployments easier to configure, repeat, upgrade, and maintain.
+
+---
+
+## 3. Understanding the two Helm charts
+
+CloudForge contains two charts with different responsibilities:
+
+| Chart | Location | Responsibility |
+|---|---|---|
+| `app-template` | `platform/charts/app-template/` | Template used to deploy tenant applications. |
+| `cloudforge` | `platform/charts/cloudforge/` | Deploys the CloudForge control plane: API and PostgreSQL. |
+
+Do not mix their template files.
+
+For example:
+
+- `api-deployment.yaml` belongs in `cloudforge/templates/`.
+- `postgres-statefulset.yaml` belongs in `cloudforge/templates/`.
+- They do not belong in `app-template/templates/`.
+
+The `app-template` chart has its own deployment, service, ingress, service account, limit range, resource quota, and network policy templates. The CloudForge chart is specifically for the control plane.
+
+---
+
+## 4. Required CloudForge chart directory structure
+
+From the project root, the target structure is:
+
+```text
+platform/
+  charts/
+    app-template/
+      Chart.yaml
+      values.yaml
+      .helmignore
+      templates/
+        _helpers.tpl
+        deployment.yaml
+        ingress.yaml
+        limitrange.yaml
+        networkpolicy.yaml
+        resourcequota.yaml
+        service.yaml
+        serviceaccount.yaml
+
+    cloudforge/
+      Chart.yaml
+      values.yaml
+      .helmignore
+      templates/
+        _helpers.tpl
+        serviceaccount.yaml
+        postgres-secret.yaml
+        postgres-service.yaml
+        postgres-statefulset.yaml
+        api-deployment.yaml
+        api-service.yaml
+        ingress.yaml
+```
+
+### CloudForge chart file count
+
+| Area | Files |
+|---|---|
+| Chart root | `Chart.yaml`, `values.yaml`, `.helmignore` |
+| `templates/` | 8 files |
+| **Total** | **11 files** |
+
+> **Important:** `_helpers.tpl` must be inside `templates/`. Helm loads template files from that folder. A helper file at the chart root will not be loaded.
+
+---
+
+## 5. Create the CloudForge chart directories
+
+Open PowerShell and go to the project root:
+
+```powershell
 cd C:\projects\CloudForge
+```
 
-# Create the chart and templates directories:
+Create the chart and template directories:
 
+```powershell
 New-Item -ItemType Directory -Force `
   platform\charts\cloudforge\templates
+```
 
-# Check the directory:
+Check the result:
 
+```powershell
 Get-ChildItem platform\charts
+```
 
-# You should see:
-#
-# app-template
-# cloudforge
+Expected:
 
+```text
+app-template
+cloudforge
+```
 
-# ============================================================
-# 6. FILE 1 — Chart.yaml
-# ============================================================
+---
 
-# Location:
-#
-# platform/charts/cloudforge/Chart.yaml
-#
-# Purpose:
-# This file tells Helm basic information about the chart.
-#
-# It identifies:
-#   - Chart API version
-#   - Chart name
-#   - Description
-#   - Chart version
-#   - Application version
-#
-# CONTENT:
+## 6. File 1 — `Chart.yaml`
 
+Location:
+
+```text
+platform/charts/cloudforge/Chart.yaml
+```
+
+Purpose: tell Helm basic information about the chart.
+
+```yaml
 apiVersion: v2
 name: cloudforge
 description: CloudForge control plane — API, UI, and Postgres
 type: application
 version: 0.1.0
 appVersion: "1.0.0"
+```
 
-# Explanation:
-#
-# version:
-#   Version of the Helm chart.
-#
-# appVersion:
-#   Version of the application being deployed.
-#
-# They are not necessarily the same.
+### What each field means
 
+| Field | Meaning |
+|---|---|
+| `apiVersion` | Helm chart API version. `v2` is the current Helm 3 format. |
+| `name` | Chart name. |
+| `description` | Human-readable description. |
+| `type` | `application` for a deployable chart. |
+| `version` | Version of the chart itself. |
+| `appVersion` | Version of the application being deployed. |
 
-# ============================================================
-# 7. FILE 2 — values.yaml
-# ============================================================
+`version` and `appVersion` are not necessarily the same. The chart can change without the application changing, and the application can change without the chart structure changing.
 
-# Location:
-#
-# platform/charts/cloudforge/values.yaml
-#
-# Purpose:
-# This file contains configurable values used by the templates.
-#
-# Instead of writing image names, ports, and resource limits
-# directly into every template, we define them here.
-#
-# CONTENT:
+---
 
+## 7. File 2 — `values.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/values.yaml
+```
+
+Purpose: hold configurable values used by the templates. Instead of writing image names, ports, and resource limits directly into every template, we define them once here.
+
+```yaml
 api:
   image:
     repository: cloudforge-api
     tag: latest
     pullPolicy: IfNotPresent
-
   replicaCount: 1
   port: 8000
-
   resources:
     requests:
       cpu: 100m
@@ -308,11 +332,9 @@ postgres:
   image: postgres:16-alpine
   database: cloudforge
   user: cloudforge
-  password: cloudforge
-
+  password: cloudforge    # dev-only; production uses Secrets Manager (see docs/security/iam-design.md)
   storage:
     size: 1Gi
-
   resources:
     requests:
       cpu: 100m
@@ -325,96 +347,65 @@ ingress:
   enabled: true
   className: nginx
   host: cloudforge.localhost
+```
 
-# UNDERSTANDING THE IMPORTANT VALUES:
-#
-# api.image.repository:
-#   Name of the Docker image for the FastAPI application.
-#
-# api.image.tag:
-#   Version/tag of the Docker image.
-#
-# api.replicaCount:
-#   Number of API Pod replicas.
-#
-# api.port:
-#   Port on which the FastAPI application listens.
-#
-# postgres.image:
-#   PostgreSQL container image.
-#
-# postgres.database:
-#   Database name.
-#
-# postgres.user:
-#   Database username.
-#
-# postgres.password:
-#   Database password.
-#
-# postgres.storage.size:
-#   Requested persistent storage size.
-#
-# ingress.host:
-#   Hostname used to access the CloudForge API.
-#
-#
-# SECURITY WARNING:
-#
-# The username and password above are development-only credentials.
-# They are included in Git as part of this learning environment.
-#
-# Do not use this approach for real production credentials.
-#
-# A Kubernetes Secret created from a committed values.yaml file
-# does not make the original password private.
-#
-# Production systems should obtain credentials from a secure
-# external secret-management solution.
+### Important values
 
+| Value | Meaning |
+|---|---|
+| `api.image.repository` | Docker image name for the FastAPI application. |
+| `api.image.tag` | Image tag. |
+| `api.image.pullPolicy` | `IfNotPresent` uses the local image loaded into kind. |
+| `api.replicaCount` | Number of API Pod replicas. |
+| `api.port` | Port the FastAPI application listens on. |
+| `postgres.image` | PostgreSQL container image. |
+| `postgres.database` | Database name. |
+| `postgres.user` | Database username. |
+| `postgres.password` | Database password. |
+| `postgres.storage.size` | Requested persistent storage size. |
+| `ingress.host` | Hostname used to access the CloudForge API. |
 
-# ============================================================
-# 8. FILE 3 — .helmignore
-# ============================================================
+> **Security warning:** The username and password above are development-only credentials. They are committed as part of this learning environment. Do not use this approach for production credentials. A Kubernetes Secret created from a committed `values.yaml` does not make the original password private. Production systems should obtain credentials from a secure external secret manager.
 
-# Location:
-#
-# platform/charts/cloudforge/.helmignore
-#
-# Purpose:
-# Specifies files that should be excluded when Helm packages
-# the chart.
-#
-# CONTENT:
+---
 
+## 8. File 3 — `.helmignore`
+
+Location:
+
+```text
+platform/charts/cloudforge/.helmignore
+```
+
+Purpose: specify files that Helm should exclude when packaging the chart.
+
+```text
 .git/
 .gitignore
 *.md
 .helmignore
+```
 
-# This is similar in concept to .gitignore.
-#
-# Difference:
-#   .gitignore  -> tells Git which files to ignore.
-#   .helmignore -> tells Helm which files to exclude from packages.
+This is similar in concept to `.gitignore`:
 
+| File | Controls |
+|---|---|
+| `.gitignore` | Which files Git ignores. |
+| `.helmignore` | Which files Helm excludes from chart packages. |
 
-# ============================================================
-# 9. FILE 4 — templates/_helpers.tpl
-# ============================================================
+---
 
-# Location:
-#
-# platform/charts/cloudforge/templates/_helpers.tpl
-#
-# Purpose:
-# Defines reusable Helm template helpers.
-#
-# Instead of repeating names and labels throughout the chart,
-# we define them once and reuse them.
-#
-# CONTENT:
+## 9. File 4 — `templates/_helpers.tpl`
 
+Location:
+
+```text
+platform/charts/cloudforge/templates/_helpers.tpl
+```
+
+Purpose: define reusable template helpers. Instead of repeating names and labels throughout the chart, define them once and reuse them.
+
+```gotemplate
 {{- define "cloudforge.name" -}}
 {{- .Chart.Name -}}
 {{- end -}}
@@ -436,100 +427,79 @@ app.kubernetes.io/name: {{ include "cloudforge.name" . }}
 app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end -}}
 
-{{/* Database connection URL */}}
+{{/* The DB URL derived from values — one source of truth */}}
 {{- define "cloudforge.databaseUrl" -}}
 {{- printf "postgresql+psycopg://%s:%s@%s-postgres:5432/%s" .Values.postgres.user .Values.postgres.password (include "cloudforge.fullname" .) .Values.postgres.database -}}
 {{- end -}}
+```
 
-# UNDERSTANDING HELPERS:
-#
-# cloudforge.name:
-#   Returns the chart name.
-#
-# cloudforge.fullname:
-#   Returns the Helm release name.
-#
-# cloudforge.labels:
-#   Returns common Kubernetes labels.
-#
-# cloudforge.selectorLabels:
-#   Returns labels used to identify the application's Pods.
-#
-# cloudforge.databaseUrl:
-#   Builds the database connection URL.
-#
-#
-# WHY IS databaseUrl IMPORTANT?
-#
-# It generates a URL using values.yaml.
-#
-# For our release name "cloudforge", it generates:
-#
-# postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
-#
-# Breakdown:
-#
-# postgresql+psycopg -> SQLAlchemy PostgreSQL driver
-# cloudforge         -> Database username
-# cloudforge         -> Database password
-# cloudforge-postgres-> Kubernetes Service name
-# 5432               -> PostgreSQL port
-# cloudforge         -> Database name
-#
-# The hostname is the important part:
-#
-# cloudforge-postgres
-#
-# It matches the PostgreSQL Service created later.
-#
-# IMPORTANT HELM RULE:
-#
-# _helpers.tpl MUST be inside templates/.
-#
-# Incorrect:
-#   cloudforge/_helpers.tpl
-#
-# Correct:
-#   cloudforge/templates/_helpers.tpl
-#
-# Helm will not load this helper file from the chart root.
-# If it is in the wrong location, templates using include
-# may fail with an undefined helper error.
+### What each helper does
 
+| Helper | Returns |
+|---|---|
+| `cloudforge.name` | The chart name. |
+| `cloudforge.fullname` | The Helm release name, truncated to 63 characters. |
+| `cloudforge.labels` | Common Kubernetes labels. |
+| `cloudforge.selectorLabels` | Labels used to select the application's Pods. |
+| `cloudforge.databaseUrl` | The database connection URL built from `values.yaml`. |
 
-# ============================================================
-# 10. FILE 5 — templates/serviceaccount.yaml
-# ============================================================
+### Why `databaseUrl` matters
 
-# Purpose:
-# Creates a Kubernetes ServiceAccount for the API Pod.
-#
-# A ServiceAccount gives a Pod an identity inside Kubernetes.
-#
-# CONTENT:
+For the release name `cloudforge`, the helper generates:
 
+```text
+postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
+```
+
+Breakdown:
+
+| Part | Meaning |
+|---|---|
+| `postgresql+psycopg` | SQLAlchemy PostgreSQL driver. |
+| `cloudforge` (first) | Database username. |
+| `cloudforge` (second) | Database password. |
+| `cloudforge-postgres` | Kubernetes Service name for PostgreSQL. |
+| `5432` | PostgreSQL port. |
+| `cloudforge` (last) | Database name. |
+
+The hostname is the important part. It matches the PostgreSQL Service created later.
+
+> **Helm rule:** `_helpers.tpl` must be inside `templates/`. Incorrect: `cloudforge/_helpers.tpl`. Correct: `cloudforge/templates/_helpers.tpl`.
+
+## 10. File 5 — `templates/serviceaccount.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/templates/serviceaccount.yaml
+```
+
+Purpose: create a Kubernetes ServiceAccount for the API Pod. A ServiceAccount gives a Pod an identity inside Kubernetes.
+
+```yaml
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ include "cloudforge.fullname" . }}-api
   labels:
     {{- include "cloudforge.labels" . | nindent 4 }}
+```
 
-# Our API Pod will use this ServiceAccount.
-#
-# This does not automatically grant extra permissions.
-# Kubernetes RBAC determines what permissions it has.
+The API Pod uses this ServiceAccount. Creating a ServiceAccount does not automatically grant extra permissions. Kubernetes RBAC determines what the ServiceAccount is allowed to do.
 
+---
 
-# ============================================================
-# 11. FILE 6 — templates/postgres-secret.yaml
-# ============================================================
+## 11. File 6 — `templates/postgres-secret.yaml`
 
-# Purpose:
-# Stores PostgreSQL environment variables in a Kubernetes Secret.
-#
-# CONTENT:
+Location:
 
+```text
+platform/charts/cloudforge/templates/postgres-secret.yaml
+```
+
+Purpose: store PostgreSQL environment variables in a Kubernetes Secret.
+
+```yaml
 apiVersion: v1
 kind: Secret
 metadata:
@@ -541,49 +511,36 @@ stringData:
   POSTGRES_USER: {{ .Values.postgres.user | quote }}
   POSTGRES_PASSWORD: {{ .Values.postgres.password | quote }}
   POSTGRES_DB: {{ .Values.postgres.database | quote }}
+```
 
-# WHAT IS A KUBERNETES SECRET?
-#
-# A Secret stores sensitive configuration such as:
-#
-#   - Passwords
-#   - API tokens
-#   - Credentials
-#
-# WHY stringData?
-#
-# Kubernetes Secret supports:
-#
-# data:
-#   Values must be base64-encoded.
-#
-# stringData:
-#   Accepts ordinary strings.
-#
-# Kubernetes converts stringData into the Secret data format.
-#
-# IMPORTANT:
-#
-# Base64 is encoding, not encryption.
-#
-# A Secret does not automatically protect a password from
-# someone who has permission to read that Secret.
-#
-# Also, this chart's password originates in values.yaml.
-# Therefore, it is still present in the Git repository.
-#
-# This is acceptable only for this local development exercise.
+### What is a Kubernetes Secret?
 
+A Secret stores sensitive configuration such as passwords, API tokens, and credentials.
 
-# ============================================================
-# 12. FILE 7 — templates/postgres-service.yaml
-# ============================================================
+Kubernetes Secrets support two data fields:
 
-# Purpose:
-# Creates a stable network address for PostgreSQL.
-#
-# CONTENT:
+| Field | Input format |
+|---|---|
+| `data` | Values must be base64-encoded. |
+| `stringData` | Accepts ordinary strings; Kubernetes converts them to the Secret data format. |
 
+We use `stringData` because it keeps the chart readable.
+
+> **Important:** Base64 is encoding, not encryption. A Secret does not automatically protect a password from someone who has permission to read it. This chart's password also originates in `values.yaml`, so it is still present in the Git repository. That is acceptable only for this local development exercise.
+
+---
+
+## 12. File 7 — `templates/postgres-service.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/templates/postgres-service.yaml
+```
+
+Purpose: create a stable network address for PostgreSQL.
+
+```yaml
 apiVersion: v1
 kind: Service
 metadata:
@@ -600,38 +557,33 @@ spec:
   selector:
     {{- include "cloudforge.selectorLabels" . | nindent 4 }}
     component: postgres
+```
 
-# WHAT IS ClusterIP?
-#
-# ClusterIP exposes a Service inside the Kubernetes cluster.
-#
-# It is normally used for internal communication.
-#
-# Our API can connect to PostgreSQL through:
-#
-#   cloudforge-postgres:5432
-#
-# WHY component: postgres?
-#
-# Both API and PostgreSQL resources share common labels.
-#
-# The component label distinguishes PostgreSQL Pods from API Pods.
-#
-# Without the component label, the Service selector could match
-# unintended Pods that share the other labels.
-#
-# This label ensures the PostgreSQL Service selects PostgreSQL.
+### Why `ClusterIP`?
 
+`ClusterIP` exposes a Service inside the Kubernetes cluster. It is normally used for internal communication. The API connects to PostgreSQL through:
 
-# ============================================================
-# 13. FILE 8 — templates/postgres-statefulset.yaml
-# ============================================================
+```text
+cloudforge-postgres:5432
+```
 
-# Purpose:
-# Deploys PostgreSQL using a StatefulSet.
-#
-# CONTENT:
+### Why the `component: postgres` label?
 
+Both the API and PostgreSQL resources share common labels. The `component` label distinguishes PostgreSQL Pods from API Pods. Without it, the Service selector could match unintended Pods that share the other labels.
+
+---
+
+## 13. File 8 — `templates/postgres-statefulset.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/templates/postgres-statefulset.yaml
+```
+
+Purpose: deploy PostgreSQL using a StatefulSet.
+
+```yaml
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -639,39 +591,31 @@ metadata:
   labels:
     {{- include "cloudforge.labels" . | nindent 4 }}
     component: postgres
-
 spec:
   serviceName: {{ include "cloudforge.fullname" . }}-postgres
   replicas: 1
-
   selector:
     matchLabels:
       {{- include "cloudforge.selectorLabels" . | nindent 6 }}
       component: postgres
-
   template:
     metadata:
       labels:
         {{- include "cloudforge.selectorLabels" . | nindent 8 }}
         component: postgres
-
     spec:
       securityContext:
         fsGroup: 999
-
       containers:
         - name: postgres
           image: {{ .Values.postgres.image }}
-
           ports:
             - name: postgres
               containerPort: 5432
               protocol: TCP
-
           envFrom:
             - secretRef:
                 name: {{ include "cloudforge.fullname" . }}-postgres
-
           readinessProbe:
             exec:
               command:
@@ -680,7 +624,6 @@ spec:
                 - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
             initialDelaySeconds: 5
             periodSeconds: 5
-
           livenessProbe:
             exec:
               command:
@@ -689,14 +632,11 @@ spec:
                 - pg_isready -U $POSTGRES_USER -d $POSTGRES_DB
             initialDelaySeconds: 30
             periodSeconds: 10
-
           resources:
             {{- toYaml .Values.postgres.resources | nindent 12 }}
-
           volumeMounts:
             - name: data
               mountPath: /var/lib/postgresql/data
-
   volumeClaimTemplates:
     - metadata:
         name: data
@@ -706,57 +646,43 @@ spec:
         resources:
           requests:
             storage: {{ .Values.postgres.storage.size }}
+```
 
-# WHY STATEFULSET INSTEAD OF DEPLOYMENT?
-#
-# A Deployment is commonly used for stateless applications.
-#
-# Example:
-#   FastAPI application
-#
-# A StatefulSet is used when Pods need stable identities and
-# persistent storage.
-#
-# Example:
-#   PostgreSQL database
-#
-# Our database stores information on disk.
-# We do not want database data to disappear just because
-# a Pod gets recreated.
-#
-# The volumeClaimTemplates section requests persistent storage.
-#
-# Kubernetes creates a PersistentVolumeClaim for the StatefulSet.
-#
-# The database mounts that storage at:
-#
-# /var/lib/postgresql/data
-#
-#
-# WHAT IS A PROBE?
-#
-# Readiness Probe:
-#   Checks whether a container is ready to receive traffic.
-#
-# Liveness Probe:
-#   Checks whether a container is still healthy.
-#
-# pg_isready:
-#   PostgreSQL's own readiness-checking utility.
-#
-# PostgreSQL does not speak HTTP, so we use pg_isready
-# instead of an HTTP health endpoint.
+### Why a StatefulSet instead of a Deployment?
 
+| Resource | Typical use |
+|---|---|
+| Deployment | Stateless applications, such as the FastAPI API. |
+| StatefulSet | Applications that need stable identity and persistent storage, such as PostgreSQL. |
 
-# ============================================================
-# 14. FILE 9 — templates/api-deployment.yaml
-# ============================================================
+The database stores data on disk. We do not want that data to disappear when a Pod is recreated. The `volumeClaimTemplates` section requests persistent storage, and Kubernetes creates a PersistentVolumeClaim for the StatefulSet. The database mounts that storage at:
 
-# Purpose:
-# Deploys the CloudForge FastAPI application.
-#
-# CONTENT:
+```text
+/var/lib/postgresql/data
+```
 
+### What is a probe?
+
+| Probe | Question it answers |
+|---|---|
+| Readiness probe | Is the container ready to receive traffic? |
+| Liveness probe | Is the container still healthy? |
+
+PostgreSQL does not speak HTTP, so the probes use `pg_isready`, PostgreSQL's own readiness-checking utility.
+
+---
+
+## 14. File 9 — `templates/api-deployment.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/templates/api-deployment.yaml
+```
+
+Purpose: deploy the CloudForge FastAPI application.
+
+```yaml
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -764,119 +690,94 @@ metadata:
   labels:
     {{- include "cloudforge.labels" . | nindent 4 }}
     component: api
-
 spec:
   replicas: {{ .Values.api.replicaCount }}
-
   selector:
     matchLabels:
       {{- include "cloudforge.selectorLabels" . | nindent 6 }}
       component: api
-
   template:
     metadata:
       labels:
         {{- include "cloudforge.selectorLabels" . | nindent 8 }}
         component: api
-
     spec:
       serviceAccountName: {{ include "cloudforge.fullname" . }}-api
-
       securityContext:
         runAsNonRoot: true
         runAsUser: 999
         fsGroup: 999
-
       containers:
         - name: api
           image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
           imagePullPolicy: {{ .Values.api.image.pullPolicy }}
-
           ports:
             - name: http
               containerPort: {{ .Values.api.port }}
               protocol: TCP
-
           env:
             - name: CF_DATABASE_URL
               value: {{ include "cloudforge.databaseUrl" . | quote }}
-
             - name: CF_SERVICE_VERSION
               value: {{ .Chart.AppVersion | quote }}
-
           livenessProbe:
             httpGet:
               path: /health
               port: http
             initialDelaySeconds: 5
             periodSeconds: 10
-
           readinessProbe:
             httpGet:
               path: /readyz
               port: http
             initialDelaySeconds: 3
             periodSeconds: 5
-
           resources:
             {{- toYaml .Values.api.resources | nindent 12 }}
-
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: false
             capabilities:
               drop:
                 - ALL
+```
 
-# IMPORTANT CONCEPTS:
-#
-# Deployment:
-#   Manages the API Pod.
-#
-# replicas:
-#   Number of API instances.
-#
-# image:
-#   Docker image used by the Pod.
-#
-# containerPort:
-#   Port used by the FastAPI application.
-#
-# env:
-#   Environment variables passed to the application.
-#
-# CF_DATABASE_URL:
-#   Database connection URL.
-#
-# /health:
-#   Liveness endpoint.
-#
-# /readyz:
-#   Readiness endpoint.
-#
-#
-# WHY DOES THE API USE cloudforge-postgres?
-#
-# The database URL helper generates:
-#
-# postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
-#
-# The hostname is the PostgreSQL Service name.
-#
-# Kubernetes DNS resolves it automatically inside the namespace.
-#
-# We do not need to hardcode a Pod IP address.
+### Important concepts
 
+| Concept | Meaning |
+|---|---|
+| Deployment | Manages the API Pod and its replicas. |
+| `replicas` | Number of API instances. |
+| `image` | Docker image used by the Pod. |
+| `containerPort` | Port used by the FastAPI application. |
+| `env` | Environment variables passed to the application. |
+| `CF_DATABASE_URL` | Database connection URL. |
+| `/health` | Liveness endpoint. |
+| `/readyz` | Readiness endpoint. |
 
-# ============================================================
-# 15. FILE 10 — templates/api-service.yaml
-# ============================================================
+### Why the API uses `cloudforge-postgres`
 
-# Purpose:
-# Creates a stable internal network address for the API.
-#
-# CONTENT:
+The database URL helper generates:
 
+```text
+postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
+```
+
+The hostname is the PostgreSQL Service name. Kubernetes DNS resolves it automatically inside the namespace, so the API does not need to hardcode a Pod IP address.
+
+---
+
+## 15. File 10 — `templates/api-service.yaml`
+
+Location:
+
+```text
+platform/charts/cloudforge/templates/api-service.yaml
+```
+
+Purpose: create a stable internal network address for the API.
+
+```yaml
 apiVersion: v1
 kind: Service
 metadata:
@@ -884,36 +785,33 @@ metadata:
   labels:
     {{- include "cloudforge.labels" . | nindent 4 }}
     component: api
-
 spec:
   type: ClusterIP
-
   ports:
     - port: {{ .Values.api.port }}
       targetPort: http
       protocol: TCP
       name: http
-
   selector:
     {{- include "cloudforge.selectorLabels" . | nindent 4 }}
     component: api
+```
 
-# The API Service selects API Pods.
-#
-# It provides a stable internal endpoint.
-#
-# The Ingress will send incoming HTTP requests to this Service.
+The API Service selects API Pods. It provides a stable internal endpoint, and the Ingress sends incoming HTTP requests to this Service.
 
+---
 
-# ============================================================
-# 16. FILE 11 — templates/ingress.yaml
-# ============================================================
+## 16. File 11 — `templates/ingress.yaml`
 
-# Purpose:
-# Exposes the CloudForge API through ingress-nginx.
-#
-# CONTENT:
+Location:
 
+```text
+platform/charts/cloudforge/templates/ingress.yaml
+```
+
+Purpose: expose the CloudForge API through ingress-nginx.
+
+```yaml
 {{- if .Values.ingress.enabled -}}
 apiVersion: networking.k8s.io/v1
 kind: Ingress
@@ -921,10 +819,8 @@ metadata:
   name: {{ include "cloudforge.fullname" . }}-api
   labels:
     {{- include "cloudforge.labels" . | nindent 4 }}
-
 spec:
   ingressClassName: {{ .Values.ingress.className }}
-
   rules:
     - host: {{ .Values.ingress.host }}
       http:
@@ -937,868 +833,789 @@ spec:
                 port:
                   number: {{ .Values.api.port }}
 {{- end }}
-
-# WHAT IS INGRESS?
-#
-# An Ingress defines HTTP routing rules into Kubernetes.
-#
-# In our case:
-#
-# cloudforge.localhost
-#       |
-#       v
-# ingress-nginx
-#       |
-#       v
-# cloudforge-api Service
-#       |
-#       v
-# FastAPI Pod
-#
-# ingress.enabled controls whether this resource is rendered.
-#
-# ingress.className tells Kubernetes which Ingress controller
-# should process the rule.
-
-
-# ============================================================
-# 17. VERIFY THE CHART FILES
-# ============================================================
-
-# Return to the project root:
-
-cd C:\projects\CloudForge
-
-# Count all files, including hidden files:
-
-(Get-ChildItem -Recurse -Force platform\charts\cloudforge -File |
-  Measure-Object).Count
-
-# Expected:
-#
-# 11
-
-# List every file:
-
-Get-ChildItem -Recurse -Force platform\charts\cloudforge -File |
-  Select-Object FullName
-
-# Check the helper file specifically:
-
-Test-Path platform\charts\cloudforge\templates\_helpers.tpl
-
-# Expected:
-#
-# True
-#
-# Also make sure this incorrect location does not contain the helper:
-
-Test-Path platform\charts\cloudforge\_helpers.tpl
-
-# Expected:
-#
-# False
-
-
-# ============================================================
-# 18. CHECK THE APP-TEMPLATE CHART
-# ============================================================
-
-# Check that the five PostgreSQL/API files were not accidentally
-# placed inside app-template/templates/.
-
-Get-ChildItem platform\charts\app-template\templates -Force
-
-# app-template should contain its own templates:
-#
-# _helpers.tpl
-# deployment.yaml
-# ingress.yaml
-# limitrange.yaml
-# networkpolicy.yaml
-# resourcequota.yaml
-# service.yaml
-# serviceaccount.yaml
-#
-# It should not contain:
-#
-# api-deployment.yaml
-# api-service.yaml
-# postgres-secret.yaml
-# postgres-service.yaml
-# postgres-statefulset.yaml
-
-
-# ============================================================
-# 19. BUILD THE DOCKER IMAGE
-# ============================================================
-
-# Kubernetes cannot automatically access an image that exists
-# only in your local Docker image store.
-#
-# First build the CloudForge API image.
-
-cd C:\projects\CloudForge
-
-docker build -t cloudforge-api:latest ./backend
-
-# Explanation:
-#
-# docker build:
-#   Builds a container image.
-#
-# -t cloudforge-api:latest:
-#   Names the image cloudforge-api with tag latest.
-#
-# ./backend:
-#   Uses the backend directory as the Docker build context.
-
-
-# ============================================================
-# 20. LOAD THE IMAGE INTO KIND
-# ============================================================
-
-# Our Kubernetes cluster is named cloudforge.
-#
-# kind uses Docker containers as Kubernetes nodes.
-#
-# We need to make the locally built image available to that node.
-
-kind load docker-image cloudforge-api:latest --name cloudforge
-
-# Verify the image is available inside the kind node:
-
-docker exec cloudforge-control-plane crictl images |
-  findstr cloudforge-api
-
-# Expected:
-#
-# docker.io/library/cloudforge-api
-# latest
-#
-# WHY DO WE DO THIS?
-#
-# The API image was built locally.
-#
-# kind's node needs access to that image.
-#
-# Loading it avoids relying on an external image registry
-# for this local development environment.
-
-
-# ============================================================
-# 21. LINT THE HELM CHARTS
-# ============================================================
-
-# Before deploying, validate the charts.
-
-helm lint platform\charts\app-template
-
-helm lint platform\charts\cloudforge
-
-# Expected:
-#
-# 1 chart(s) linted, 0 chart(s) failed
-#
-# You might see:
-#
-# [INFO] Chart.yaml: icon is recommended
-#
-# This is an informational recommendation, not a chart failure.
-
-
-# ============================================================
-# 22. RENDER THE HELM TEMPLATE
-# ============================================================
-
-# Helm templates are not ordinary Kubernetes YAML files.
-#
-# They contain placeholders and template expressions.
-#
-# helm template renders those expressions into actual YAML.
-#
-# Run:
-
-helm template cloudforge platform\charts\cloudforge `
-  --namespace cloudforge-system `
-  --show-only templates/api-deployment.yaml
-
-# Look for:
-
-# CF_DATABASE_URL:
-#
-# postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
-#
-# This is an important verification.
-#
-# It proves that:
-#
-# 1. Helm loaded values.yaml.
-# 2. Helm loaded _helpers.tpl.
-# 3. The databaseUrl helper executed.
-# 4. The generated database hostname is cloudforge-postgres.
-#
-# If you see an error saying:
-#
-# function "cloudforge.databaseUrl" not defined
-#
-# Check whether _helpers.tpl is inside templates/.
-
-
-# ============================================================
-# 23. INSTALL THE CLOUD FORGE CHART
-# ============================================================
-
-# Now deploy the chart to Kubernetes.
-
-helm install cloudforge platform\charts\cloudforge `
-  --namespace cloudforge-system `
-  --create-namespace
-
-# Explanation:
-#
-# helm install:
-#   Installs a Helm chart.
-#
-# cloudforge:
-#   Name of the Helm release.
-#
-# platform\charts\cloudforge:
-#   Local chart directory.
-#
-# --namespace cloudforge-system:
-#   Deploys resources into this namespace.
-#
-# --create-namespace:
-#   Creates the namespace if it does not already exist.
-#
-# Expected:
-#
-# NAME: cloudforge
-# NAMESPACE: cloudforge-system
-# STATUS: deployed
-# REVISION: 1
-#
-# A Helm release is an installed instance of a Helm chart.
-
-
-# ============================================================
-# 24. CHECK THE KUBERNETES PODS
-# ============================================================
-
-kubectl get pods -n cloudforge-system
-
-# Expected after startup:
-
-# NAME                          READY   STATUS
-# cloudforge-api-xxxxx          1/1     Running
-# cloudforge-postgres-0         1/1     Running
-#
-# The API Pod name contains a generated suffix.
-#
-# The PostgreSQL Pod has a stable StatefulSet name:
-#
-# cloudforge-postgres-0
-#
-# WHAT DOES 1/1 MEAN?
-#
-# 1 container is ready out of 1 total container.
-#
-# WHAT DOES Running MEAN?
-#
-# The Pod is running.
-#
-# It does not by itself prove the application can reach
-# the database. We will verify that with /readyz.
-
-
-# ============================================================
-# 25. WATCH POD STARTUP
-# ============================================================
-
-kubectl get pods -n cloudforge-system -w
-
-# The -w flag means watch.
-#
-# Kubernetes updates the output as Pod status changes.
-#
-# You might temporarily see:
-#
-# Pending
-# ContainerCreating
-#
-# These can be normal during startup.
-#
-# Wait until both Pods show:
-#
-# 1/1 Running
-#
-# Press Ctrl+C to stop watching.
-
-
-# ============================================================
-# 26. TROUBLESHOOTING
-# ============================================================
-
-# PROBLEM 1:
-#
-# ImagePullBackOff
-#
-# Meaning:
-# Kubernetes cannot obtain the requested API image.
-#
-# Possible cause:
-# The image was built locally but not loaded into kind.
-#
-# Fix:
-
-kind load docker-image cloudforge-api:latest --name cloudforge
-
-# Then check:
-
-kubectl get pods -n cloudforge-system
-
-
-# PROBLEM 2:
-#
-# PostgreSQL Pod remains Pending.
-#
-# Meaning:
-# Kubernetes may be unable to provision the requested storage.
-#
-# Check PersistentVolumeClaims:
-
-kubectl get pvc -n cloudforge-system
-
-# Check StorageClasses:
-
-kubectl get sc
-
-# kind commonly provides a local-path StorageClass.
-#
-# The exact result should be checked in your cluster.
-#
-# If the PVC remains Pending, inspect its events:
-
-kubectl describe pvc -n cloudforge-system
-
-
-# PROBLEM 3:
-#
-# CrashLoopBackOff
-#
-# Meaning:
-# The container repeatedly starts and exits.
-#
-# Inspect the Pod:
-
-kubectl describe pod -n cloudforge-system POD_NAME
-
-# Inspect its logs:
-
-kubectl logs -n cloudforge-system POD_NAME --tail=50
-
-# Replace POD_NAME with the actual Pod name.
-
-
-# PROBLEM 4:
-#
-# Helm says:
-#
-# Error: repo platform not found
-#
-# First check that the chart directory exists:
-
-Test-Path platform\charts\cloudforge\Chart.yaml
-
-# If this returns False, Helm cannot find the local chart.
-#
-# This is a path or file-creation problem, not necessarily
-# a Helm repository problem.
-
-
-# PROBLEM 5:
-#
-# Helm says:
-#
-# function "cloudforge.databaseUrl" not defined
-#
-# Check the helper file:
-
-Test-Path platform\charts\cloudforge\templates\_helpers.tpl
-
-# It must be:
-#
-# cloudforge/templates/_helpers.tpl
-#
-# Not:
-#
-# cloudforge/_helpers.tpl
-
-
-# PROBLEM 6:
-#
-# The PostgreSQL Service does not select the expected Pod.
-#
-# Inspect labels:
-
-kubectl get pods -n cloudforge-system --show-labels
-
-# Inspect the Service:
-
-kubectl describe service cloudforge-postgres `
-  -n cloudforge-system
-
-# Check that the PostgreSQL Pod has:
-#
-# component=postgres
-#
-# The API Pod should have:
-#
-# component=api
-
-
-# ============================================================
-# 27. TEST THE API THROUGH INGRESS
-# ============================================================
-
-# We have an Ingress rule for:
-#
-# cloudforge.localhost
-#
-# Our kind cluster has host port mappings for HTTP and HTTPS.
-#
-# We can use curl.exe with --resolve to direct this hostname
-# to 127.0.0.1 without changing the Windows hosts file.
-#
-# Test the health endpoint:
-
-curl.exe --resolve cloudforge.localhost:80:127.0.0.1 `
-  http://cloudforge.localhost/health
-
-# Expected:
-
-# {"status":"healthy","service":"cloudforge","version":"1.0.0"}
-#
-# This verifies the HTTP routing path reaches the API.
-
-
-# ============================================================
-# 28. TEST DATABASE CONNECTIVITY
-# ============================================================
-
-# Now test the readiness endpoint:
-
-curl.exe --resolve cloudforge.localhost:80:127.0.0.1 `
-  http://cloudforge.localhost/readyz
-
-# Expected:
-
-# {"status":"ready","checks":{"database":"ok"}}
-#
-# THIS IS THE MOST IMPORTANT TEST.
-#
-# Why?
-#
-# The response says:
-#
-# "database": "ok"
-#
-# That indicates the API's database readiness check succeeded.
-#
-# The intended connection path is:
-#
-# FastAPI Pod
-#     |
-#     v
-# CF_DATABASE_URL
-#     |
-#     v
-# cloudforge-postgres
-#     |
-#     v
-# PostgreSQL Service
-#     |
-#     v
-# PostgreSQL Pod
-#     |
-#     v
-# Database query: SELECT 1
-#     |
-#     v
-# Successful response
-#
-# If this test passes, we have verified much more than
-# simply starting two containers.
-
-
-# ============================================================
-# 29. TEST SWAGGER DOCUMENTATION
-# ============================================================
-
-# FastAPI automatically provides Swagger UI at /docs.
-
-curl.exe --resolve cloudforge.localhost:80:127.0.0.1 `
-  http://cloudforge.localhost/docs
-
-# The endpoint should return HTML.
-#
-# For the actual Swagger interface, open a browser:
-
-# http://cloudforge.localhost/docs
-#
-# If the browser cannot resolve the hostname, you can add:
-#
-# 127.0.0.1 cloudforge.localhost
-# 127.0.0.1 sample-app.localhost
-#
-# To:
-#
-# C:\Windows\System32\drivers\etc\hosts
-#
-# Edit the hosts file as Administrator.
-#
-# Note:
-# curl.exe --resolve can work without modifying the hosts file.
-
-
-# ============================================================
-# 30. UNDERSTANDING THE COMPLETE REQUEST FLOW
-# ============================================================
-
-# When a client requests:
-#
-# http://cloudforge.localhost/readyz
-#
-# The request travels through these components:
-#
-# STEP 1:
-# The client sends an HTTP request.
-#
-# STEP 2:
-# ingress-nginx receives the request.
-#
-# STEP 3:
-# The Ingress rule matches cloudforge.localhost.
-#
-# STEP 4:
-# Ingress forwards the request to cloudforge-api Service.
-#
-# STEP 5:
-# The API Service forwards traffic to the FastAPI Pod.
-#
-# STEP 6:
-# FastAPI handles /readyz.
-#
-# STEP 7:
-# The API uses CF_DATABASE_URL to connect to PostgreSQL.
-#
-# STEP 8:
-# Kubernetes DNS resolves cloudforge-postgres.
-#
-# STEP 9:
-# The PostgreSQL Service routes traffic to the database Pod.
-#
-# STEP 10:
-# PostgreSQL executes SELECT 1.
-#
-# STEP 11:
-# The API returns database: ok.
-#
-#
-# COMPLETE ARCHITECTURE:
-#
-#        Client
-#          |
-#          v
-#   cloudforge.localhost
-#          |
-#          v
-#     ingress-nginx
-#          |
-#          v
-#   cloudforge-api Service
-#          |
-#          v
-#     FastAPI Pod
-#          |
-#          | CF_DATABASE_URL
-#          v
-# cloudforge-postgres Service
-#          |
-#          v
-#   PostgreSQL Pod
-#          |
-#          v
-#    Persistent Storage
-
-
-# ============================================================
-# 31. WHY WE USE DIFFERENT KUBERNETES RESOURCES
-# ============================================================
-
-# Resource             Purpose
-#
-# Deployment           Manages stateless API Pods.
-#
-# StatefulSet          Manages PostgreSQL with stable identity
-#                      and persistent storage.
-#
-# Service              Provides stable networking for Pods.
-#
-# Secret               Supplies database credentials.
-#
-# ServiceAccount       Gives the API Pod a Kubernetes identity.
-#
-# Ingress              Defines HTTP routing into the cluster.
-#
-# PersistentVolumeClaim Requests persistent storage.
-#
-# Configurable values  Allow chart settings to be changed
-#                      without rewriting every template.
-
-
-# ============================================================
-# 32. CHECKPOINT D — COMPLETION CHECKLIST
-# ============================================================
-
-# Before considering Checkpoint D complete, verify:
-
-# [ ] cloudforge chart directory exists.
-# [ ] Chart.yaml exists at the chart root.
-# [ ] values.yaml exists at the chart root.
-# [ ] .helmignore exists at the chart root.
-# [ ] _helpers.tpl is inside templates/.
-# [ ] All 8 template files exist.
-# [ ] app-template contains only its own templates.
-# [ ] Docker image builds successfully.
-# [ ] Image is loaded into the kind cluster.
-# [ ] helm lint succeeds for both charts.
-# [ ] helm template renders the expected database URL.
-# [ ] helm install reports STATUS: deployed.
-# [ ] API Pod reaches 1/1 Running.
-# [ ] PostgreSQL Pod reaches 1/1 Running.
-# [ ] /health returns healthy.
-# [ ] /readyz returns database: ok.
-# [ ] /docs returns the Swagger UI HTML.
-
-
-# ============================================================
-# 33. WHAT WE HAVE ACHIEVED
-# ============================================================
-
-# Before Checkpoint D:
-#
-# Sample application:
-#   Running inside Kubernetes.
-#
-# CloudForge platform:
-#   Running through Docker Compose.
-#
-# After Checkpoint D:
-#
-# Sample application:
-#   Running inside Kubernetes.
-#
-# CloudForge API:
-#   Running inside Kubernetes.
-#
-# PostgreSQL:
-#   Running inside Kubernetes with persistent storage.
-#
-# Ingress:
-#   Routes cloudforge.localhost to the CloudForge API.
-#
-# Database connectivity:
-#   Verified through /readyz.
-#
-# The same application code can run in different environments.
-# We changed the deployment mechanism, not the application itself.
-
-
-# ============================================================
-# 34. RUNNING THE PROJECT WITH TASK
-# ============================================================
-
-#
-# The Taskfile.yml is in the project root. It lets us use a few
-# short commands instead of remembering every deployment command.
-#
-# Check that the required tools are available:
-#
-#   docker --version
-#   kind version
-#   kubectl version --client
-#   helm version
-#   task --version
-#
-# Start the local environment:
-#
-#   task up
-#
-# On a clean machine, task up takes roughly 70-95 seconds. On a
-# warm machine, it takes less than one second because every task
-# has a status: check that proves the work is already done.
-#
-# WHAT task up DOES:
-#
-#   cluster  -> creates the kind cluster if it is not running
-#   ingress  -> installs ingress-nginx if it is not rolled out
-#   build    -> builds and loads the images if they are not in kind
-#   deploy   -> Helm installs both releases if they are not deployed
-#
-# The status: checks are the important part. They make task up
-# idempotent: running it twice is safe, and the second run skips
-# work that is already complete.
-#
-# Check the deployment:
-#
-#   task e2e
-#
-# It waits for the Pods to be ready, requests the health,
-# readiness, and documentation URLs, and checks for expected words
-# in each response. curl sends the request; findstr checks the text.
-# The curl commands also use --retry, because ingress-nginx can
-# return a short-lived 503 while it programs a newly created route.
-#
-# To see the Pods yourself:
-#
-#   kubectl get pods --all-namespaces
-#
-# Preview the commands without running them:
-#
-#   task --dry up
-#
-# When the environment is already warm, --dry prints
-# "is up to date" for each task. To see the actual commands even
-# when the status checks pass, use:
-#
-#   task --dry --force up
-#
-# Remove the local environment when finished:
-#
-#   task down
-#
-# WARNING: task down deletes the kind cluster and its local
-# database data.
-#
-# FORCING A SINGLE STEP:
-#
-# The status checks prove that a step was already done. They do
-# not detect that the source code changed. After editing backend
-# or sample-app code, force only the build step:
-#
-#   task --force build
-#
-# After editing a Helm chart, force only the deploy step:
-#
-#   task --force deploy
-#
-# Do not run "task --force up" for this purpose. --force applies
-# to every task in the chain, including cluster, so Task would try
-# to create a cluster that already exists.
-#
-# These Taskfile commands use kind, kubectl, Helm, and curl
-# directly. They do not need separate .ps1 helper files.
-#
-# The sections after the Helm revision questions explain the
-# status: mechanism, how to test each task in isolation, common
-# errors, the complete task up timeline, the annotated Taskfile,
-# and the lessons from the findstr bug.
-
-
-# ============================================================
-# 35. REVISION QUESTIONS
-# ============================================================
-
-# Q1. What is Helm?
-#
-# A Kubernetes package manager that groups templates,
-# configuration, and metadata into charts.
-#
-# Q2. What is Chart.yaml?
-#
-# The file containing Helm chart metadata.
-#
-# Q3. What is values.yaml?
-#
-# The file containing configurable chart values.
-#
-# Q4. What is _helpers.tpl?
-#
-# A file containing reusable Helm template helpers.
-#
-# Q5. Where must _helpers.tpl be located?
-#
-# Inside the chart's templates/ directory.
-#
-# Q6. Why do we use a StatefulSet for PostgreSQL?
-#
-# Because PostgreSQL needs stable identity and persistent storage.
-#
-# Q7. Why do we use a Deployment for FastAPI?
-#
-# Because the API is treated as a stateless application.
-#
-# Q8. What is a Kubernetes Service?
-#
-# A stable network endpoint for accessing Pods.
-#
-# Q9. Why does the API connect to cloudforge-postgres?
-#
-# Because that is the Kubernetes Service name for PostgreSQL.
-#
-# Q10. What does ClusterIP mean?
-#
-# A Service that is reachable internally within the cluster.
-#
-# Q11. What does Ingress do?
-#
-# Defines HTTP routing rules into the Kubernetes cluster.
-#
-# Q12. Why do we load the Docker image into kind?
-#
-# So the kind node can access the locally built image.
-#
-# Q13. What does ImagePullBackOff usually indicate?
-#
-# Kubernetes cannot obtain the requested container image.
-#
-# Q14. What does 1/1 Running mean?
-#
-# One container is ready out of one container in the Pod.
-#
-# Q15. Why is /readyz important?
-#
-# It checks whether the application is ready, including
-# its configured database readiness check.
-#
-# Q16. What does database: ok prove?
-#
-# It indicates the API's database check succeeded.
-#
-# Q17. Is base64 encryption?
-#
-# No. Base64 is an encoding format.
-#
-# Q18. Why should production passwords not be committed
-# in values.yaml?
-#
-# Because anyone with access to the repository may read them.
-#
-# Q19. What is a Helm release?
-#
-# An installed instance of a Helm chart.
-#
-# Q20. What is the difference between a chart and a release?
-#
-# Chart = deployment package.
-# Release = installed instance of that package.
-
+```
+
+### What is an Ingress?
+
+An Ingress defines HTTP routing rules into Kubernetes. In this project:
+
+```text
+cloudforge.localhost
+        |
+        v
+   ingress-nginx
+        |
+        v
+cloudforge-api Service
+        |
+        v
+   FastAPI Pod
+```
+
+`ingress.enabled` controls whether this resource is rendered. `ingress.className` tells Kubernetes which Ingress controller should process the rule.
 
 ---
 
-## Section A — How Task's `status:` check works
+## 17. Verify the chart files
+
+Return to the project root:
+
+```powershell
+cd C:\projects\CloudForge
+```
+
+Count all files, including hidden files:
+
+```powershell
+(Get-ChildItem -Recurse -Force platform\charts\cloudforge -File |
+  Measure-Object).Count
+```
+
+Expected:
+
+```text
+11
+```
+
+List every file:
+
+```powershell
+Get-ChildItem -Recurse -Force platform\charts\cloudforge -File |
+  Select-Object FullName
+```
+
+Check the helper file specifically:
+
+```powershell
+Test-Path platform\charts\cloudforge\templates\_helpers.tpl
+```
+
+Expected:
+
+```text
+True
+```
+
+Also make sure this incorrect location does not contain the helper:
+
+```powershell
+Test-Path platform\charts\cloudforge\_helpers.tpl
+```
+
+Expected:
+
+```text
+False
+```
+
+---
+
+## 18. Check the `app-template` chart
+
+Check that the PostgreSQL and API files were not accidentally placed inside `app-template/templates/`.
+
+```powershell
+Get-ChildItem platform\charts\app-template\templates -Force
+```
+
+`app-template` should contain its own templates:
+
+```text
+_helpers.tpl
+deployment.yaml
+ingress.yaml
+limitrange.yaml
+networkpolicy.yaml
+resourcequota.yaml
+service.yaml
+serviceaccount.yaml
+```
+
+It should **not** contain:
+
+```text
+api-deployment.yaml
+api-service.yaml
+postgres-secret.yaml
+postgres-service.yaml
+postgres-statefulset.yaml
+```
+
+## 19. Build the Docker image
+
+Kubernetes cannot automatically access an image that exists only in your local Docker image store. Build the CloudForge API image first.
+
+```powershell
+cd C:\projects\CloudForge
+docker build -t cloudforge-api:latest ./backend
+```
+
+| Part | Meaning |
+|---|---|
+| `docker build` | Builds a container image. |
+| `-t cloudforge-api:latest` | Names the image `cloudforge-api` with tag `latest`. |
+| `./backend` | Uses the `backend` directory as the Docker build context. |
+
+---
+
+## 20. Load the image into kind
+
+The cluster is named `cloudforge`. kind uses Docker containers as Kubernetes nodes. The locally built image must be made available to that node.
+
+```powershell
+kind load docker-image cloudforge-api:latest --name cloudforge
+```
+
+Verify the image is available inside the kind node:
+
+```powershell
+docker exec cloudforge-control-plane crictl images |
+  findstr cloudforge-api
+```
+
+Expected:
+
+```text
+docker.io/library/cloudforge-api
+latest
+```
+
+### Why load the image into kind?
+
+The API image was built locally. The kind node needs access to that image. Loading it avoids relying on an external image registry for this local development environment.
+
+---
+
+## 21. Lint the Helm charts
+
+Before deploying, validate both charts:
+
+```powershell
+helm lint platform\charts\app-template
+helm lint platform\charts\cloudforge
+```
+
+Expected:
+
+```text
+1 chart(s) linted, 0 chart(s) failed
+```
+
+You might also see:
+
+```text
+[INFO] Chart.yaml: icon is recommended
+```
+
+That is an informational recommendation, not a chart failure.
+
+---
+
+## 22. Render the Helm templates
+
+Helm templates are not ordinary Kubernetes YAML files. They contain placeholders and template expressions. `helm template` renders those expressions into actual YAML.
+
+```powershell
+helm template cloudforge platform\charts\cloudforge `
+  --namespace cloudforge-system `
+  --show-only templates/api-deployment.yaml
+```
+
+Look for:
+
+```text
+CF_DATABASE_URL:
+```
+
+and the generated value:
+
+```text
+postgresql+psycopg://cloudforge:cloudforge@cloudforge-postgres:5432/cloudforge
+```
+
+This verifies that:
+
+1. Helm loaded `values.yaml`.
+2. Helm loaded `_helpers.tpl`.
+3. The `databaseUrl` helper executed.
+4. The generated database hostname is `cloudforge-postgres`.
+
+If you see:
+
+```text
+function "cloudforge.databaseUrl" not defined
+```
+
+check whether `_helpers.tpl` is inside `templates/`.
+
+---
+
+## 23. Install the CloudForge chart
+
+Deploy the chart to Kubernetes:
+
+```powershell
+helm upgrade --install cloudforge platform\charts\cloudforge `
+  --namespace cloudforge-system `
+  --create-namespace
+```
+
+| Part | Meaning |
+|---|---|
+| `helm upgrade --install` | Upgrade the release if it exists; install it if it does not. |
+| `cloudforge` | Name of the Helm release. |
+| `platform\charts\cloudforge` | Local chart directory. |
+| `--namespace cloudforge-system` | Deploy resources into this namespace. |
+| `--create-namespace` | Create the namespace if it does not already exist. |
+
+Expected on the first install:
+
+```text
+NAME: cloudforge
+NAMESPACE: cloudforge-system
+STATUS: deployed
+REVISION: 1
+```
+
+On a later run, Helm upgrades the existing release instead of installing a new one. This is the same idempotent command the Taskfile uses.
+
+### `helm install` versus `helm upgrade --install`
+
+| Command | If the release exists | If the release does not exist |
+|---|---|---|
+| `helm install` | Fails with "cannot re-use a name that is still in use" | Installs it |
+| `helm upgrade` | Upgrades it | Fails with "release: not found" |
+| `helm upgrade --install` | Upgrades it | Installs it |
+
+For a repeatable local workflow, `helm upgrade --install` is the right choice.
+
+A Helm **release** is an installed instance of a Helm chart.
+
+---
+
+## 24. Check the Kubernetes Pods
+
+```powershell
+kubectl get pods -n cloudforge-system
+```
+
+Expected after startup:
+
+```text
+NAME                          READY   STATUS
+cloudforge-api-xxxxx          1/1     Running
+cloudforge-postgres-0         1/1     Running
+```
+
+The API Pod name contains a generated suffix. The PostgreSQL Pod has a stable StatefulSet name: `cloudforge-postgres-0`.
+
+| Field | Meaning |
+|---|---|
+| `1/1` | One container is ready out of one total container. |
+| `Running` | The Pod is running. |
+
+`Running` does not by itself prove the application can reach the database. That is verified with `/readyz` later.
+
+---
+
+## 25. Watch Pod startup
+
+```powershell
+kubectl get pods -n cloudforge-system -w
+```
+
+The `-w` flag means **watch**. Kubernetes updates the output as Pod status changes.
+
+You might temporarily see:
+
+```text
+Pending
+ContainerCreating
+```
+
+These can be normal during startup. Wait until both Pods show:
+
+```text
+1/1 Running
+```
+
+Press `Ctrl+C` to stop watching.
+
+---
+
+## 26. Troubleshooting the Helm deployment
+
+### Problem 1 — `ImagePullBackOff`
+
+Meaning: Kubernetes cannot obtain the requested API image.
+
+Possible cause: the image was built locally but not loaded into kind.
+
+Fix:
+
+```powershell
+kind load docker-image cloudforge-api:latest --name cloudforge
+```
+
+Then check:
+
+```powershell
+kubectl get pods -n cloudforge-system
+```
+
+### Problem 2 — PostgreSQL Pod remains `Pending`
+
+Meaning: Kubernetes may be unable to provision the requested storage.
+
+Check PersistentVolumeClaims:
+
+```powershell
+kubectl get pvc -n cloudforge-system
+```
+
+Check StorageClasses:
+
+```powershell
+kubectl get sc
+```
+
+kind commonly provides a local-path StorageClass. The exact result should be checked in your cluster.
+
+If the PVC remains Pending, inspect its events:
+
+```powershell
+kubectl describe pvc -n cloudforge-system
+```
+
+### Problem 3 — `CrashLoopBackOff`
+
+Meaning: the container repeatedly starts and exits.
+
+Inspect the Pod:
+
+```powershell
+kubectl describe pod -n cloudforge-system POD_NAME
+```
+
+Inspect its logs:
+
+```powershell
+kubectl logs -n cloudforge-system POD_NAME --tail=50
+```
+
+Replace `POD_NAME` with the actual Pod name.
+
+### Problem 4 — `Error: repo platform not found`
+
+First check that the chart directory exists:
+
+```powershell
+Test-Path platform\charts\cloudforge\Chart.yaml
+```
+
+If this returns `False`, Helm cannot find the local chart. This is a path or file-creation problem, not necessarily a Helm repository problem.
+
+### Problem 5 — `function "cloudforge.databaseUrl" not defined`
+
+Check the helper file:
+
+```powershell
+Test-Path platform\charts\cloudforge\templates\_helpers.tpl
+```
+
+It must be:
+
+```text
+cloudforge/templates/_helpers.tpl
+```
+
+Not:
+
+```text
+cloudforge/_helpers.tpl
+```
+
+### Problem 6 — The PostgreSQL Service does not select the expected Pod
+
+Inspect labels:
+
+```powershell
+kubectl get pods -n cloudforge-system --show-labels
+```
+
+Inspect the Service:
+
+```powershell
+kubectl describe service cloudforge-postgres `
+  -n cloudforge-system
+```
+
+Check that the PostgreSQL Pod has:
+
+```text
+component=postgres
+```
+
+The API Pod should have:
+
+```text
+component=api
+```
+
+---
+
+## 27. Test the API through Ingress
+
+We have an Ingress rule for `cloudforge.localhost`. The kind cluster maps host ports 80 and 443 into the node, so requests can reach ingress-nginx.
+
+Use `curl.exe --resolve` to direct the hostname to `127.0.0.1` without changing the Windows hosts file:
+
+```powershell
+curl.exe --fail --silent --show-error `
+  --resolve cloudforge.localhost:80:127.0.0.1 `
+  http://cloudforge.localhost/health
+```
+
+Expected:
+
+```json
+{"status":"healthy","service":"cloudforge","version":"1.0.0"}
+```
+
+This verifies that the HTTP routing path reaches the API.
+
+## 28. Test database connectivity
+
+Now test the readiness endpoint:
+
+```powershell
+curl.exe --fail --silent --show-error `
+  --resolve cloudforge.localhost:80:127.0.0.1 `
+  http://cloudforge.localhost/readyz
+```
+
+Expected:
+
+```json
+{"status":"ready","checks":{"database":"ok"}}
+```
+
+This is the most important test.
+
+The response says `"database": "ok"`, which indicates that the API's database readiness check succeeded.
+
+### The connection path
+
+```text
+FastAPI Pod
+     |
+     v
+CF_DATABASE_URL
+     |
+     v
+cloudforge-postgres
+     |
+     v
+PostgreSQL Service
+     |
+     v
+PostgreSQL Pod
+     |
+     v
+Database query: SELECT 1
+     |
+     v
+Successful response
+```
+
+If this test passes, we have verified much more than simply starting two containers. We have verified that the API can resolve the Service name, connect to PostgreSQL, and execute a query.
+
+---
+
+## 29. Test Swagger documentation
+
+FastAPI automatically provides Swagger UI at `/docs`.
+
+```powershell
+curl.exe --fail --silent --show-error `
+  --resolve cloudforge.localhost:80:127.0.0.1 `
+  http://cloudforge.localhost/docs
+```
+
+The endpoint should return HTML.
+
+For the interactive Swagger interface, open a browser:
+
+```text
+http://cloudforge.localhost/docs
+```
+
+If the browser cannot resolve the hostname, add these lines to:
+
+```text
+C:\Windows\System32\drivers\etc\hosts
+```
+
+```text
+127.0.0.1 cloudforge.localhost
+127.0.0.1 sample-app.localhost
+```
+
+Edit the hosts file as Administrator.
+
+> **Note:** `curl.exe --resolve` works without modifying the hosts file. The hosts-file entry is only for browser access.
+
+---
+
+## 30. Understanding the complete request flow
+
+When a client requests `http://cloudforge.localhost/readyz`, the request travels through these components:
+
+| Step | What happens |
+|---|---|
+| 1 | The client sends an HTTP request. |
+| 2 | ingress-nginx receives the request. |
+| 3 | The Ingress rule matches `cloudforge.localhost`. |
+| 4 | Ingress forwards the request to the `cloudforge-api` Service. |
+| 5 | The API Service forwards traffic to the FastAPI Pod. |
+| 6 | FastAPI handles `/readyz`. |
+| 7 | The API uses `CF_DATABASE_URL` to connect to PostgreSQL. |
+| 8 | Kubernetes DNS resolves `cloudforge-postgres`. |
+| 9 | The PostgreSQL Service routes traffic to the database Pod. |
+| 10 | PostgreSQL executes `SELECT 1`. |
+| 11 | The API returns `database: ok`. |
+
+### Complete architecture
+
+```text
+        Client
+          |
+          v
+ cloudforge.localhost
+          |
+          v
+    ingress-nginx
+          |
+          v
+ cloudforge-api Service
+          |
+          v
+    FastAPI Pod
+          |
+          | CF_DATABASE_URL
+          v
+cloudforge-postgres Service
+          |
+          v
+  PostgreSQL Pod
+          |
+          v
+ Persistent Storage
+```
+
+---
+
+## 31. Why we use different Kubernetes resources
+
+| Resource | Purpose |
+|---|---|
+| Deployment | Manages stateless API Pods. |
+| StatefulSet | Manages PostgreSQL with stable identity and persistent storage. |
+| Service | Provides stable networking for Pods. |
+| Secret | Supplies database credentials. |
+| ServiceAccount | Gives the API Pod a Kubernetes identity. |
+| Ingress | Defines HTTP routing into the cluster. |
+| PersistentVolumeClaim | Requests persistent storage. |
+| Configurable values | Allow chart settings to change without rewriting every template. |
+
+Each resource solves a different problem. Using the right resource makes the system easier to operate and reason about.
+
+---
+
+## 32. Checkpoint D — completion checklist
+
+Before considering Checkpoint D complete, verify:
+
+- [ ] `cloudforge` chart directory exists.
+- [ ] `Chart.yaml` exists at the chart root.
+- [ ] `values.yaml` exists at the chart root.
+- [ ] `.helmignore` exists at the chart root.
+- [ ] `_helpers.tpl` is inside `templates/`.
+- [ ] All 8 template files exist.
+- [ ] `app-template` contains only its own templates.
+- [ ] Docker image builds successfully.
+- [ ] Image is loaded into the kind cluster.
+- [ ] `helm lint` succeeds for both charts.
+- [ ] `helm template` renders the expected database URL.
+- [ ] `helm upgrade --install` reports `STATUS: deployed`.
+- [ ] API Pod reaches `1/1 Running`.
+- [ ] PostgreSQL Pod reaches `1/1 Running`.
+- [ ] `/health` returns `healthy`.
+- [ ] `/readyz` returns `database: ok`.
+- [ ] `/docs` returns the Swagger UI HTML.
+- [ ] `task e2e` passes all six checks.
+
+---
+
+## 33. What we have achieved
+
+| Area | Before Checkpoint D | After Checkpoint D |
+|---|---|---|
+| Sample application | Running inside Kubernetes | Running inside Kubernetes |
+| CloudForge API | Running through Docker Compose | Running inside Kubernetes |
+| PostgreSQL | Running through Docker Compose | Running inside Kubernetes with persistent storage |
+| Ingress | Not used for CloudForge | Routes `cloudforge.localhost` to the API |
+| Database connectivity | Verified in Docker Compose | Verified through `/readyz` |
+| Automation | Manual commands | `task up`, `task e2e`, `task down` |
+
+The same application code can run in different environments. We changed the deployment mechanism, not the application itself.
+
+---
+
+## 34. Running the project with Task
+
+The `Taskfile.yml` in the project root lets us use a few short commands instead of remembering every deployment command.
+
+### Check the required tools
+
+```powershell
+docker --version
+kind version
+kubectl version --client
+helm version
+task --version
+```
+
+### Start the local environment
+
+```powershell
+task up
+```
+
+On a clean machine, `task up` takes roughly 70–95 seconds. On a warm machine, it takes less than one second because every task has a `status:` check that proves the work is already done.
+
+What `task up` does:
+
+| Task | What it does |
+|---|---|
+| `cluster` | Creates the kind cluster if it is not running. |
+| `ingress` | Installs ingress-nginx if it is not rolled out. |
+| `build` | Builds and loads the images if they are not in kind. |
+| `deploy` | Helm installs both releases if they are not deployed. |
+
+The `status:` checks are the important part. They make `task up` **idempotent**: running it twice is safe, and the second run skips work that is already complete.
+
+### Check the deployment
+
+```powershell
+task e2e
+```
+
+It waits for the Pods to be ready, requests the health, readiness, and documentation URLs, and checks for expected words in each response. `curl` sends the request; `findstr` checks the text.
+
+The curl commands also use `--retry`, because ingress-nginx can return a short-lived 503 while it programs a newly created route.
+
+### See the Pods yourself
+
+```powershell
+kubectl get pods --all-namespaces
+```
+
+### Preview the commands without running them
+
+```powershell
+task --dry up
+```
+
+When the environment is already warm, `--dry` prints `is up to date` for each task. To see the actual commands even when the status checks pass, use:
+
+```powershell
+task --dry --force up
+```
+
+### Remove the local environment
+
+```powershell
+task down
+```
+
+> **Warning:** `task down` deletes the kind cluster and its local database data.
+
+### Forcing a single step
+
+The status checks prove that a step was already done. They do not detect that the source code changed. After editing backend or sample-app code, force only the build step:
+
+```powershell
+task --force build
+```
+
+After editing a Helm chart, force only the deploy step:
+
+```powershell
+task --force deploy
+```
+
+Do not run `task --force up` for this purpose. `--force` applies to every task in the chain, including `cluster`, so Task would try to create a cluster that already exists.
+
+### No PowerShell helper files
+
+These Taskfile commands use `kind`, `kubectl`, `Helm`, and `curl` directly. They do not need separate `.ps1` helper files.
+
+Part II explains the `status:` mechanism, isolation testing, troubleshooting, the complete `task up` timeline, and the annotated Taskfile.
+
+---
+
+## 35. Revision questions — Helm and Kubernetes
+
+### Questions
+
+1. What is Helm?
+2. What is `Chart.yaml`?
+3. What is `values.yaml`?
+4. What is `_helpers.tpl`?
+5. Where must `_helpers.tpl` be located?
+6. Why do we use a StatefulSet for PostgreSQL?
+7. Why do we use a Deployment for FastAPI?
+8. What is a Kubernetes Service?
+9. Why does the API connect to `cloudforge-postgres`?
+10. What does `ClusterIP` mean?
+11. What does Ingress do?
+12. Why do we load the Docker image into kind?
+13. What does `ImagePullBackOff` usually indicate?
+14. What does `1/1 Running` mean?
+15. Why is `/readyz` important?
+16. What does `database: ok` prove?
+17. Is base64 encryption?
+18. Why should production passwords not be committed in `values.yaml`?
+19. What is a Helm release?
+20. What is the difference between a chart and a release?
+
+### Short answers
+
+1. A Kubernetes package manager that groups templates, configuration, and metadata into charts.
+2. The file containing Helm chart metadata.
+3. The file containing configurable chart values.
+4. A file containing reusable Helm template helpers.
+5. Inside the chart's `templates/` directory.
+6. Because PostgreSQL needs stable identity and persistent storage.
+7. Because the API is treated as a stateless application.
+8. A stable network endpoint for accessing Pods.
+9. Because that is the Kubernetes Service name for PostgreSQL.
+10. A Service that is reachable internally within the cluster.
+11. It defines HTTP routing rules into the Kubernetes cluster.
+12. So the kind node can access the locally built image.
+13. Kubernetes cannot obtain the requested container image.
+14. One container is ready out of one container in the Pod.
+15. It checks whether the application is ready, including its configured database readiness check.
+16. It indicates that the API's database check succeeded.
+17. No. Base64 is an encoding format.
+18. Because anyone with access to the repository may read them.
+19. An installed instance of a Helm chart.
+20. Chart = deployment package; release = installed instance of that package.
+
+# Part II — Taskfile automation
+
+## 36. How Task's `status:` check works
 
 A Taskfile task can have three parts:
 
@@ -1808,9 +1625,15 @@ A Taskfile task can have three parts:
 | `cmds:` | The commands that do the work when the answer is no. |
 | `deps:` | Tasks that must run before this task. |
 
-Task runs the `status:` commands first. If every status command exits with code 0, Task prints `task: Task "name" is up to date` and skips the `cmds:`. If any status command exits with a non-zero code, Task runs the `cmds:`.
+Task runs the `status:` commands first. If every status command exits with code 0, Task prints:
 
-The exit code is the signal. Task does not read the text. A command that prints `cloudforge` but exits 1 is a failed status check. A command that prints nothing but exits 0 is a successful status check.
+```text
+task: Task "name" is up to date
+```
+
+and skips the `cmds:`. If any status command exits with a non-zero code, Task runs the `cmds:`.
+
+The **exit code** is the signal. Task does not read the text. A command that prints `cloudforge` but exits 1 is a failed status check. A command that prints nothing but exits 0 is a successful status check.
 
 ### The decision flow
 
@@ -1834,7 +1657,9 @@ The same flow applies to every task with a `status:` block: `cluster`, `ingress`
 
 ### Why we need status checks: idempotency
 
-Idempotent means: running the operation once has the same end state as running it many times. `task up` should be safe to run repeatedly. Without a status check, the second run would execute:
+**Idempotent** means running an operation once has the same end state as running it many times. `task up` should be safe to run repeatedly.
+
+Without a status check, the second run would execute:
 
 ```powershell
 kind create cluster --config kind/cluster.yaml
@@ -1865,7 +1690,7 @@ cloudforge\r\n
 
 `\r` is a carriage return. `\n` is a line feed. Together they are CRLF, the Windows line ending.
 
-`findstr /x` means exact line match. When `findstr` reads from a pipe, the carriage return can remain part of the line. The comparison becomes:
+`findstr /x` means **exact line match**. When `findstr` reads from a pipe, the carriage return can remain part of the line. The comparison becomes:
 
 ```text
 "cloudforge\r"  vs  "cloudforge"
@@ -1873,7 +1698,7 @@ cloudforge\r\n
 
 Those are not equal, so `findstr` prints nothing and exits 1. The output looks identical on screen because `\r` only moves the cursor back to the start of the line. You cannot see it in the terminal.
 
-The important lesson: the failure depends on how the text reaches `findstr`. An interactive PowerShell pipeline may normalize the text and make the command appear to work, while Task runs the command through `cmd.exe` and gets a different result. That is why the status check must be tested through Task, not only by typing the pipeline into PowerShell.
+> **Important:** The failure depends on how the text reaches `findstr`. An interactive PowerShell pipeline may normalize the text and make the command appear to work, while Task runs the command through `cmd.exe` and gets a different result. Test the status check through Task, not only by typing the pipeline into PowerShell.
 
 ### The fix: use a structured command, then a substring match
 
@@ -1890,8 +1715,6 @@ After Task renders the variables, the command is:
 docker ps --filter "name=cloudforge-control-plane" --filter "status=running" --format "{{.Names}}" | findstr /i cloudforge
 ```
 
-Break it down:
-
 | Part | Meaning |
 |---|---|
 | `docker ps` | List containers. |
@@ -1902,7 +1725,14 @@ Break it down:
 
 `findstr /i` does not care about the trailing `\r`. The substring `cloudforge` is present, so it exits 0. If the container is missing or stopped, `docker ps` prints nothing, `findstr` exits 1, and Task runs `kind create cluster`.
 
-The `{{"{{"}}.Names{{"}}"}}` part is Task template escaping. Task uses `{{ ... }}` for its own variables. Docker uses `{{ .Names }}` for its format strings. To tell Task "print these braces literally", write `{{"{{"}}` for the opening braces and `{{"}}"}}` for the closing braces. Without the escape, Task would try to evaluate `.Names` as a Task variable.
+### Why the `{{"{{"}}.Names{{"}}"}}` escaping is necessary
+
+Task uses `{{ ... }}` for its own variables. Docker uses `{{ .Names }}` for its format strings. To tell Task "print these braces literally", write:
+
+- `{{"{{"}}` for the opening braces.
+- `{{"}}"}}` for the closing braces.
+
+Without the escape, Task would try to evaluate `.Names` as a Task variable.
 
 ### The status checks in the final Taskfile
 
@@ -1910,8 +1740,8 @@ The `{{"{{"}}.Names{{"}}"}}` part is Task template escaping. Task uses `{{ ... }
 |---|---|---|
 | `cluster` | `docker ps ... \| findstr /i cloudforge` | The kind control-plane container is running. |
 | `ingress` | `kubectl rollout status deployment/ingress-nginx-controller -n ingress-nginx --timeout=5s` | The ingress controller is rolled out. |
-| `build` | `docker exec cloudforge-control-plane crictl images \| findstr /i cloudforge-api` (and the same for `sample-app`) | Both images are already inside the kind node. |
-| `deploy` | `helm status cloudforge -n cloudforge-system \| findstr /i /c:"STATUS: deployed"` (and the same for `sample-app`) | Both Helm releases are deployed. |
+| `build` | `docker exec cloudforge-control-plane crictl images \| findstr /i cloudforge-api` and the same for `sample-app` | Both images are already inside the kind node. |
+| `deploy` | `helm status cloudforge -n cloudforge-system \| findstr /i /c:"STATUS: deployed"` and the same for `sample-app` | Both Helm releases are deployed. |
 
 Two status commands in one task are allowed. Task requires all of them to exit 0 before it skips the task.
 
@@ -1992,7 +1822,7 @@ Do not use `task --force up` to force one step. `--force` applies to every task 
 
 ---
 
-## Section B — Testing the Taskfile in isolation
+## 37. Testing the Taskfile in isolation
 
 Debugging a whole pipeline is slow. If `task up` fails, you do not know whether the problem is the cluster, the ingress controller, the image build, or Helm. Run the tasks one at a time.
 
@@ -2111,7 +1941,7 @@ Expected: `STATUS: deployed` twice, then `exit: 0` twice.
 
 ### Test the exact shell Task uses
 
-Task uses `cmd.exe` on Windows. If you want to see exactly what Task sees, run the command through `cmd.exe` from PowerShell:
+Task uses `cmd.exe` on Windows. To see exactly what Task sees, run the command through `cmd.exe` from PowerShell:
 
 ```powershell
 cmd /c 'docker ps --filter "name=cloudforge-control-plane" --filter "status=running" --format "{{.Names}}" | findstr /i cloudforge'
@@ -2154,15 +1984,15 @@ task: Task "build" is up to date
 task: Task "deploy" is up to date
 ```
 
-Measured in this project: 0.67 seconds. That is the idempotency proof. The commands are not running; the status checks are proving that they do not need to run.
+Measured in this project: **0.67 seconds**. That is the idempotency proof. The commands are not running; the status checks are proving that they do not need to run.
 
 ---
 
-## Section C — Troubleshooting the Taskfile
+## 38. Troubleshooting the Taskfile
 
 Five concrete errors, with the symptom, the cause, and the fix.
 
-### C.1 `task cluster` says "node(s) already exist"
+### 38.1 `task cluster` says "node(s) already exist"
 
 Symptom:
 
@@ -2206,7 +2036,7 @@ task: Task "cluster" is up to date
 
 Do not delete the cluster to work around this error. Deleting it also deletes the local database data, and the next `task up` has to rebuild everything. Fix the check instead.
 
-### C.2 `helm upgrade --install` says "release does not exist"
+### 38.2 `helm upgrade --install` says "release does not exist"
 
 Symptom:
 
@@ -2240,7 +2070,7 @@ The `STATUS: deployed` line is the proof. A release in `failed` status is differ
 
 For an idempotent Taskfile, `helm upgrade --install` is the right choice.
 
-### C.3 `task e2e` fails with a 503 from nginx
+### 38.3 `task e2e` fails with a 503 from nginx
 
 Symptom:
 
@@ -2267,7 +2097,11 @@ The final `e2e` task handles the short window with curl retries:
 curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/health
 ```
 
-`--retry 10` retries transient failures, including HTTP 503. `--retry-delay 2` waits two seconds between attempts. `--retry-connrefused` also retries a connection that is refused while the controller is starting.
+| Flag | Purpose |
+|---|---|
+| `--retry 10` | Retry transient failures, including HTTP 503. |
+| `--retry-delay 2` | Wait two seconds between attempts. |
+| `--retry-connrefused` | Retry while the port is not accepting connections yet. |
 
 In the verified run, the first health check saw two 503 responses and then succeeded. `task e2e` still passed all six checks. The retries are not hiding a failure; they are waiting for a known startup window.
 
@@ -2279,7 +2113,7 @@ kubectl logs -n ingress-nginx deployment/ingress-nginx-controller --tail=50
 
 Do not remove `--fail` to make the test pass. Without `--fail`, curl exits 0 even for an HTTP error, and the test would report success while the site is broken.
 
-### C.4 `task up` runs `build` and `ingress` twice
+### 38.4 `task up` runs `build` and `ingress` twice
 
 Symptom: the build output or the ingress apply output appears twice during `task up`.
 
@@ -2302,8 +2136,6 @@ up:
     - task: deploy
 ```
 
-Difference between the two styles:
-
 | Style | When it runs | Order |
 |---|---|---|
 | `deps:` | Before the task's own `cmds:` | Dependencies may run in parallel. |
@@ -2311,11 +2143,9 @@ Difference between the two styles:
 
 For a learning Taskfile, the explicit `cmds` list is easier to read and easier to debug.
 
-### C.5 `findstr` returns nothing when the string is present
+### 38.5 `findstr` returns nothing when the string is present
 
 Symptom: you can see the text in the terminal, but the pipeline prints nothing and exits 1.
-
-Causes and fixes:
 
 | Cause | Example | Fix |
 |---|---|---|
@@ -2336,7 +2166,7 @@ kind get clusters | findstr /r ".*cloudforge.*"
 
 ---
 
-## Section D — The complete `task up` timeline
+## 39. The complete `task up` timeline
 
 This is the trace of a clean run and a warm run.
 
@@ -2345,12 +2175,12 @@ This is the trace of a clean run and a warm run.
 | Stage | What Task runs | Clean run | Warm run |
 |---|---|---|---|
 | `cluster` | status check, then `kind create cluster` | about 15 seconds | under 0.1 seconds (skipped) |
-| `ingress` | status check, then `kubectl apply` and `kubectl rollout status` | about 20-30 seconds | under 0.1 seconds (skipped) |
-| `build` | status check, then two `docker build` and two `kind load` commands | about 30-40 seconds | under 0.1 seconds (skipped) |
-| `deploy` | status check, then two `helm upgrade --install` commands | about 5-10 seconds | under 0.1 seconds (skipped) |
+| `ingress` | status check, then `kubectl apply` and `kubectl rollout status` | about 20–30 seconds | under 0.1 seconds (skipped) |
+| `build` | status check, then two `docker build` and two `kind load` commands | about 30–40 seconds | under 0.1 seconds (skipped) |
+| `deploy` | status check, then two `helm upgrade --install` commands | about 5–10 seconds | under 0.1 seconds (skipped) |
 | **Total** | | **about 73 seconds** | **about 0.67 seconds** |
 
-The measured clean run in this project was 73.3 seconds. An earlier run with a cold sample-app dependency cache took 94 seconds. The difference is Docker layer caching, not Task.
+The measured clean run in this project was 76.8 seconds in the final verification. An earlier run with a cold sample-app dependency cache took 94 seconds. The difference is Docker layer caching, not Task.
 
 ### Step 1 — `task cluster`
 
@@ -2489,14 +2319,12 @@ task: Task "deploy" is up to date
 
 TotalSeconds
 ------------
-   0.6728906
+   0.673282
 ```
 
 That is the complete warm timeline. The work is not faster; it is skipped.
 
----
-
-## Section E — How to read the final Taskfile
+## 40. The annotated Taskfile
 
 This is the complete working `Taskfile.yml` after the fix. Every line is explained below.
 
@@ -2623,7 +2451,7 @@ tasks:
 | `KIND` | `kind` | `cluster`, `down`, `build` |
 | `DOCKER` | `docker` | `cluster`, `build` |
 
-Changing a value here changes every command that uses it. That is why the cluster name appears in the docker filter, the kind commands, and the helm release names without being repeated as a literal.
+Changing a value here changes every command that uses it. That is why the cluster name appears in the Docker filter, the kind commands, and the Helm release names without being repeated as a literal.
 
 ### `default`
 
@@ -2713,7 +2541,7 @@ The status checks look inside the kind node with `crictl`, not only at the local
 
 Both images must be present for the task to skip. If either `findstr` fails, Task rebuilds and reloads both images. That is slightly more work than necessary when only one image is missing, but it keeps the task simple and predictable.
 
-Remember the caveat: this check proves the image names exist, not that they contain the latest source. After changing code, run `task --force build`.
+> **Caveat:** This check proves the image names exist, not that they contain the latest source. After changing code, run `task --force build`.
 
 ### `deploy`
 
@@ -2798,9 +2626,7 @@ The one pre-existing `scripts/preflight.ps1` is a tool check, not part of the Ta
 
 ---
 
-## Section F — Revision questions for the Taskfile
-
-These questions cover the Taskfile and the findstr fix. The Helm questions are in section 35.
+## 41. Revision questions — Taskfile and the findstr bug
 
 ### Questions
 
@@ -2846,7 +2672,7 @@ These questions cover the Taskfile and the findstr fix. The Helm questions are i
 
 ---
 
-## Section G — What we learned from the findstr bug
+## 42. What we learned from the findstr bug
 
 The bug looked like a Kubernetes problem. `task cluster` failed with "node(s) already exist", which sounds like kind or Docker was confused. The real problem was one layer earlier: a status check returned the wrong exit code. That is a useful reminder that the first error message is not always the cause.
 
@@ -2882,6 +2708,14 @@ The bug looked like a Kubernetes problem. `task cluster` failed with "node(s) al
 
 ---
 
-# ============================================================
-# END OF NOTE 3
-# ============================================================
+## 43. One-minute summary
+
+CloudForge now runs inside Kubernetes. PostgreSQL is a StatefulSet with persistent storage, the FastAPI API is a Deployment, and Kubernetes Services give both stable network names. The API reaches the database through `cloudforge-postgres`, and ingress-nginx routes `cloudforge.localhost` and `sample-app.localhost` to the right Services.
+
+Helm packages the Kubernetes resources into charts. The `cloudforge` chart deploys the control plane, while `app-template` is the template for tenant applications. `values.yaml` holds the configurable values, `_helpers.tpl` builds shared names, labels, and the database URL, and the templates render the Deployment, StatefulSet, Services, Secret, ServiceAccount, and Ingress.
+
+The Taskfile turns the manual workflow into repeatable commands. `task up` creates the cluster, installs ingress-nginx, builds and loads the images, and deploys both Helm releases. Each step has a `status:` check, so a warm run skips work that is already done. `task e2e` waits for the Pods and runs six HTTP checks with retries for the brief ingress startup window. `task down` removes the cluster and its local data.
+
+The findstr bug is the main lesson. `findstr /x` compared an exact line, but `kind get clusters` returned CRLF text, so the status check failed even though the cluster was running. The fix uses `docker ps` with a `status=running` filter and a case-insensitive substring match. The deeper lesson is to test the exit code in the exact shell that Task uses, and to isolate each piece before composing the full pipeline.
+
+**Core mental model:** Kubernetes runs the workload, Helm packages it, ingress-nginx exposes it, and the Taskfile makes the whole workflow repeatable.
