@@ -31,18 +31,23 @@ tasks:
   cluster:
     desc: Create the kind cluster if it does not exist
     status:
-      - '{{.KIND}} get clusters | findstr /x /c:"{{.CLUSTER_NAME}}"'
+      - '{{.DOCKER}} ps --filter "name={{.CLUSTER_NAME}}-control-plane" --filter "status=running" --format "{{"{{"}}.Names{{"}}"}}" | findstr /i {{.CLUSTER_NAME}}'
     cmds:
       - '{{.KIND}} create cluster --config kind/cluster.yaml'
 
   ingress:
     desc: Install ingress-nginx into the cluster
+    status:
+      - '{{.KUBECTL}} rollout status deployment/ingress-nginx-controller --namespace ingress-nginx --timeout=5s'
     cmds:
       - '{{.KUBECTL}} apply -f https://raw.githubusercontent.com/kubernetes/ingress-nginx/controller-{{.INGRESS_NGINX_VERSION}}/deploy/static/provider/kind/deploy.yaml'
       - '{{.KUBECTL}} rollout status deployment/ingress-nginx-controller --namespace ingress-nginx --timeout=120s'
 
   build:
     desc: Build Docker images and load them into kind
+    status:
+      - '{{.DOCKER}} exec {{.CLUSTER_NAME}}-control-plane crictl images | findstr /i cloudforge-api'
+      - '{{.DOCKER}} exec {{.CLUSTER_NAME}}-control-plane crictl images | findstr /i sample-app'
     cmds:
       - '{{.DOCKER}} build -t cloudforge-api:latest ./backend'
       - '{{.KIND}} load docker-image cloudforge-api:latest --name {{.CLUSTER_NAME}}'
@@ -51,6 +56,9 @@ tasks:
 
   deploy:
     desc: Helm install CloudForge and sample-app
+    status:
+      - '{{.HELM}} status cloudforge --namespace {{.NAMESPACE}} | findstr /i /c:"STATUS: deployed"'
+      - '{{.HELM}} status sample-app --namespace cf-sample-app | findstr /i /c:"STATUS: deployed"'
     cmds:
       - '{{.HELM}} upgrade --install cloudforge platform/charts/cloudforge --namespace {{.NAMESPACE}} --create-namespace'
       - '{{.HELM}} upgrade --install sample-app platform/charts/app-template --namespace cf-sample-app --create-namespace --set ingress.host=sample-app.localhost'
@@ -69,12 +77,12 @@ tasks:
     cmds:
       - '{{.KUBECTL}} wait --namespace cloudforge-system --for=condition=Ready pod --all --timeout=120s'
       - '{{.KUBECTL}} wait --namespace cf-sample-app --for=condition=Ready pod --all --timeout=120s'
-      - 'curl.exe --fail --silent --show-error --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/health | findstr /i /r /c:status.*healthy'
-      - 'curl.exe --fail --silent --show-error --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/readyz | findstr /r /c:database.*ok'
-      - 'curl.exe --fail --silent --show-error --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/docs | findstr /i /c:swagger > NUL'
-      - 'curl.exe --fail --silent --show-error --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/ | findstr /i /r /c:service.*sample-app'
-      - 'curl.exe --fail --silent --show-error --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/health | findstr /i /r /c:status.*healthy'
-      - 'curl.exe --fail --silent --show-error --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/readyz | findstr /i /r /c:status.*ready'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/health | findstr /i /r /c:status.*healthy'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/readyz | findstr /r /c:database.*ok'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/docs | findstr /i /c:swagger > NUL'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/ | findstr /i /r /c:service.*sample-app'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/health | findstr /i /r /c:status.*healthy'
+      - 'curl.exe --fail --silent --show-error --retry 10 --retry-delay 2 --retry-connrefused --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/readyz | findstr /i /r /c:status.*ready'
 
   aws:up:
     desc: Provision AWS infrastructure (D5)
