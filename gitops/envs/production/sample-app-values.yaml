@@ -1,0 +1,7 @@
+app:
+  name: sample-app
+image:
+  repository: sample-app
+  tag: latest
+ingress:
+  host: sample-app.localhost

@@ -1,0 +1,25 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cloudforge-production
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git
+    targetRevision: main
+    path: platform/charts/cloudforge
+    helm:
+      valueFiles:
+        - ../../../gitops/envs/production/cloudforge-values.yaml
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cloudforge-system
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

@@ -1,0 +1,11 @@
+api:
+  replicaCount: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+postgres:
+  storage:
+    size: 1Gi
+ingress:
+  host: cloudforge.localhost
