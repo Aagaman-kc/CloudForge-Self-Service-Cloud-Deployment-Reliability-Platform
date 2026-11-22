@@ -1,214 +1,235 @@
-# Note 4 — ArgoCD, Private GitHub Repository & GitOps
-# Project: CloudForge
-# Environment: Windows PowerShell + Docker Desktop + kind
-# Kubernetes context: kind-cloudforge
+# CloudForge --- Argo CD & GitOps
 
-# ============================================================
-# 1. WHAT WE ARE BUILDING
-# ============================================================
+**Learning note:** Private GitHub repository, Helm, Argo CD
+Applications, and Kubernetes reconciliation\
+**Environment:** Windows PowerShell · Docker Desktop · kind\
+**Kubernetes context:** `kind-cloudforge`\
+**Repository:**
+`https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git`
 
-In D1 and D2, we deployed CloudForge using Docker, Kubernetes and Helm.
+------------------------------------------------------------------------
 
-Now we are introducing ArgoCD.
+## 1. The goal: move from manual deployments to GitOps
 
-ArgoCD is a GitOps continuous delivery tool for Kubernetes.
+In the earlier CloudForge milestones, we deployed workloads using
+Docker, Kubernetes, and Helm. In this milestone, Argo CD becomes the
+deployment controller.
 
-Instead of manually running Helm or kubectl every time we want to
-update an application, we store the desired deployment configuration
-in Git.
+Without GitOps, the workflow is typically:
 
-ArgoCD continuously compares:
+``` text
+Developer -> helm/kubectl command -> Kubernetes
+```
 
-- What Git says should be running.
-- What is actually running inside Kubernetes.
+With GitOps, the workflow becomes:
 
-If they differ, ArgoCD can synchronize the cluster with Git.
+``` text
+Developer -> Git commit/push -> GitHub -> Argo CD -> Kubernetes
+```
 
-Our architecture:
+Git stores the **desired state**: the configuration that should be
+running. Argo CD continuously compares that desired state with the live
+resources in Kubernetes. When they differ, Argo CD reports the
+difference and---when synchronization is configured---can bring the
+cluster back into line with Git.
 
-GitHub Repository
-       |
-       | ArgoCD reads Git
-       v
-    ArgoCD
-       |
-       | Renders Helm charts
-       v
- Kubernetes Cluster
-       |
-       +---- cloudforge-system
-       |       +---- FastAPI Deployment
-       |       +---- PostgreSQL StatefulSet
-       |       +---- Services
-       |       +---- Ingress
-       |
-       +---- cf-sample-app
-               +---- Sample Application
+### CloudForge architecture
 
-The important idea:
+``` text
+Private GitHub repository
+        |
+        | Argo CD reads repository
+        v
+   Argo CD
+        |
+        | repo-server fetches Git and renders Helm
+        v
+ Kubernetes API server
+        |
+        +---- cloudforge-system
+        |       +---- FastAPI Deployment
+        |       +---- PostgreSQL StatefulSet
+        |       +---- Services
+        |       +---- Ingress
+        |
+        +---- cf-sample-app
+                +---- Sample application
+```
 
-Git becomes the source of truth for deployment configuration.
+**Mental model:** Git declares what should exist; Argo CD compares and
+reconciles; Kubernetes runs the workloads.
 
-# ============================================================
-# 2. UNDERSTAND THE IMPORTANT ARGOCD COMPONENTS
-# ============================================================
+------------------------------------------------------------------------
 
-When ArgoCD is installed, several components run inside Kubernetes.
+## 2. Argo CD concepts and components
 
-| Component | Responsibility |
-|---|---|
-| argocd-server | Provides the API and web dashboard |
-| argocd-repo-server | Connects to Git and renders Helm/Kustomize manifests |
-| argocd-application-controller | Compares Git with Kubernetes and manages synchronization |
-| argocd-applicationset-controller | Generates Applications from ApplicationSet definitions |
-| argocd-dex-server | Provides identity integration |
-| argocd-redis | Caches application-related data |
-| argocd-notifications-controller | Handles application notifications |
+Argo CD is a Kubernetes continuous-delivery tool designed around GitOps.
+It is itself installed into a Kubernetes cluster, in our case the
+`argocd` namespace.
 
-Think of them this way:
+  ------------------------------------------------------------------------
+  Component                            Responsibility
+  ------------------------------------ -----------------------------------
+  `argocd-server`                      API server and web dashboard;
+                                       clients and the CLI communicate
+                                       with it
 
-- Server: interface through which users interact.
-- Repo server: reads and prepares deployment configuration.
-- Application controller: makes sure Kubernetes matches the desired configuration.
+  `argocd-repo-server`                 Fetches repository content and
+                                       generates manifests from Helm,
+                                       Kustomize, or plain YAML
 
-# ============================================================
-# 3. VERIFY THE KUBERNETES CONTEXT
-# ============================================================
+  `argocd-application-controller`      Watches Application resources,
+                                       compares desired and live state,
+                                       and coordinates sync
 
-Before installing anything, verify that kubectl is communicating
-with the intended cluster.
+  `argocd-applicationset-controller`   Generates Applications from
+                                       ApplicationSet definitions
 
-PowerShell:
+  `argocd-dex-server`                  Identity integration in
+                                       installations configured to use Dex
 
+  `argocd-redis`                       Caching used by Argo CD
+
+  `argocd-notifications-controller`    Sends configured application
+                                       notifications
+  ------------------------------------------------------------------------
+
+A useful way to remember the main three:
+
+-   **Server:** the interface/API.
+-   **Repo server:** obtains and renders the desired configuration.
+-   **Application controller:** compares Git-rendered state with the
+    cluster and coordinates reconciliation.
+
+### Important Kubernetes terms
+
+-   **CRD (CustomResourceDefinition):** extends the Kubernetes API with
+    a new resource type.
+-   **Application:** an Argo CD custom resource that describes a source
+    and a destination.
+-   **AppProject:** defines logical grouping and boundaries for
+    Applications.
+-   **ApplicationSet:** generates multiple Applications from templates
+    and generators.
+
+------------------------------------------------------------------------
+
+## 3. Confirm the correct Kubernetes cluster
+
+Before installing or changing anything, make sure `kubectl` is targeting
+the intended cluster.
+
+Run in PowerShell:
+
+``` powershell
 kubectl config current-context
+```
 
 Expected:
 
+``` text
 kind-cloudforge
+```
 
-If the wrong context is selected:
+If necessary:
 
+``` powershell
 kubectl config use-context kind-cloudforge
-
-Check the cluster:
-
 kubectl get nodes
+```
 
-Why does this matter?
+**Why this matters:** a workstation may have several Kubernetes
+contexts. Applying a manifest to the wrong context can create or modify
+resources in an unintended cluster.
 
-You might have multiple Kubernetes clusters configured on your computer.
+------------------------------------------------------------------------
 
-Running commands against the wrong context can install or modify
-resources in the wrong cluster.
+## 4. Install Argo CD
 
-# ============================================================
-# 4. INSTALL ARGOCD
-# ============================================================
+### 4.1 Create its namespace
 
-## 4.1 Create the namespace
-
+``` powershell
 kubectl create namespace argocd
+```
 
-A namespace separates ArgoCD's resources from application resources.
+Namespaces keep groups of Kubernetes resources logically separated:
 
-For example:
+-   `argocd` --- Argo CD control-plane resources.
+-   `cloudforge-system` --- CloudForge platform resources.
+-   `cf-sample-app` --- sample application resources.
 
-- argocd: ArgoCD itself.
-- cloudforge-system: CloudForge platform.
-- cf-sample-app: Sample tenant application.
+### 4.2 Apply the official installation manifest
 
-## 4.2 Install ArgoCD
-
-Apply the official installation manifest:
-
+``` powershell
 kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml
+```
 
-This creates ArgoCD Kubernetes resources, including:
+This installs Argo CD resources such as Deployments, Services, RBAC
+resources, and CRDs.
 
-- Deployments
-- Services
-- RBAC resources
-- Custom Resource Definitions (CRDs)
+### 4.3 Verify the installation
 
-A CRD extends Kubernetes with a new resource type.
-
-ArgoCD introduces resources such as:
-
-- Application
-- AppProject
-- ApplicationSet
-
-Once installed, Kubernetes understands these additional resource types.
-
-## 4.3 Verify installation
-
+``` powershell
 kubectl get pods -n argocd
-
-Wait until the ArgoCD pods are ready.
-
-Check Deployments:
-
 kubectl get deployments -n argocd
-
-Check the Application CRD:
-
 kubectl get crd applications.argoproj.io
+```
 
-If the CRD is missing, Kubernetes cannot create ArgoCD Application
-resources yet.
+Wait for the Argo CD Pods to become Ready. The
+`applications.argoproj.io` CRD must exist before Kubernetes can accept
+Argo CD `Application` resources.
 
-# ============================================================
-# 5. ACCESS THE ARGOCD DASHBOARD
-# ============================================================
+------------------------------------------------------------------------
 
-ArgoCD's server is normally exposed internally through a Kubernetes Service.
+## 5. Open the Argo CD dashboard
 
-For local development, use port-forwarding:
+For local development, port-forward the Argo CD server:
 
+``` powershell
 kubectl port-forward -n argocd svc/argocd-server 8080:443
+```
 
-Keep this terminal open.
+Keep this terminal running, then open:
 
-Open:
-
+``` text
 https://localhost:8080
+```
 
-## 5.1 Retrieve the initial admin password
+### Retrieve the initial admin password
 
-kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" | ForEach-Object {
-    [System.Text.Encoding]::UTF8.GetString(
-        [System.Convert]::FromBase64String($_)
-    )
-}
+``` powershell
+kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath="{.data.password}" |
+    ForEach-Object {
+        [System.Text.Encoding]::UTF8.GetString(
+            [System.Convert]::FromBase64String($_)
+        )
+    }
+```
 
-Login:
+Sign in with:
 
-Username: admin
-Password: output from the command
+-   **Username:** `admin`
+-   **Password:** the value printed by the command
 
-The initial password is stored in a Kubernetes Secret.
+The initial password is stored in a Kubernetes Secret. Do not commit it
+to Git, paste it into documentation, or expose it in screenshots. Follow
+your environment's guidance for changing/removing the initial credential
+after setup.
 
-Do not commit it to Git or share it in screenshots.
+------------------------------------------------------------------------
 
-# ============================================================
-# 6. EXPOSE ARGOCD THROUGH INGRESS
-# ============================================================
+## 6. Expose the dashboard with an Ingress
 
-Port-forwarding is useful for development, but we also configured
-an Ingress.
+Port-forwarding is convenient for local access. We also configured an
+Ingress with the intended hostname:
 
-An Ingress routes HTTP/HTTPS traffic to Kubernetes Services.
-
-Our intended address:
-
+``` text
 https://argocd.localhost
+```
 
-Create:
+### YAML file 1 --- `platform/argocd/ingress.yaml`
 
-platform/argocd/ingress.yaml
-
-YAML:
-
+``` yaml
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -230,63 +251,92 @@ spec:
                 name: argocd-server
                 port:
                   number: 443
+```
 
-Apply:
+### Understand this Ingress manifest
 
+  -----------------------------------------------------------------------
+  Field                               Meaning
+  ----------------------------------- -----------------------------------
+  `apiVersion`                        Uses the Kubernetes networking API
+                                      for Ingress resources
+
+  `kind: Ingress`                     Declares that this manifest creates
+                                      an Ingress
+
+  `metadata.name`                     Names this resource `argocd-server`
+
+  `metadata.namespace`                Creates it in the `argocd`
+                                      namespace
+
+  `backend-protocol: "HTTPS"`         Tells the NGINX Ingress controller
+                                      to communicate with the backend
+                                      using HTTPS
+
+  `ssl-redirect: "true"`              Requests HTTPS redirection from the
+                                      NGINX Ingress controller
+
+  `ingressClassName: nginx`           Selects the NGINX Ingress
+                                      controller
+
+  `host`                              Matches requests for
+                                      `argocd.localhost`
+
+  `path: /` + `Prefix`                Routes requests under `/`
+
+  `service.name`                      Sends traffic to the
+                                      `argocd-server` Service
+
+  `service.port.number: 443`          Uses port 443 on that Service
+  -----------------------------------------------------------------------
+
+Apply it:
+
+``` powershell
 kubectl apply -f platform/argocd/ingress.yaml
+kubectl get ingress -n argocd
+```
 
-Now open:
+Then try `https://argocd.localhost`. A local certificate warning may
+appear depending on the local TLS setup. If the Ingress hostname or
+controller is not configured correctly, continue using port-forwarding.
 
-https://argocd.localhost
+**Why was this applied manually? --- Bootstrapping:** Argo CD cannot
+manage its own initial Ingress before Argo CD is installed and able to
+read its configuration. We therefore create this initial access resource
+manually. Later, Argo CD configuration can itself be managed through
+GitOps.
 
-The browser may show a certificate warning because this is a local
-development environment.
+------------------------------------------------------------------------
 
-If the hostname or Ingress does not work, use port-forwarding instead.
+## 7. Install the Argo CD CLI on Windows
 
-## Why did we apply this manually?
+The CLI is a client for the Argo CD API. It is separate from the Argo CD
+server running in Kubernetes.
 
-This is called the bootstrapping problem.
+We initially saw:
 
-ArgoCD cannot manage its own Ingress before ArgoCD has been installed
-and configured.
-
-Therefore, we apply this initial resource manually.
-
-Later, we can manage more of the ArgoCD configuration through GitOps.
-
-# ============================================================
-# 7. INSTALL THE ARGOCD CLI ON WINDOWS
-# ============================================================
-
-The ArgoCD CLI allows us to interact with the ArgoCD server from PowerShell.
-
-We initially tried:
-
-argocd version
-
-PowerShell returned:
-
+``` text
 argocd: The term 'argocd' is not recognized
+```
 
-This happened because the CLI was not installed or available in PATH.
+That means PowerShell could not find the executable (it may not have
+been installed, or its directory may not be in `PATH`).
 
-Chocolatey and the attempted winget package lookup did not work.
+The installation approach used in this environment was to download the
+Windows executable from the official GitHub release:
 
-We downloaded the Windows executable directly from the official GitHub release.
-
-## 7.1 Download the latest release
-
+``` powershell
 $version = (Invoke-RestMethod https://api.github.com/repos/argoproj/argo-cd/releases/latest).tag_name
-
 $url = "https://github.com/argoproj/argo-cd/releases/download/$version/argocd-windows-amd64.exe"
 
 New-Item -ItemType Directory -Force "$env:USERPROFILE\bin" | Out-Null
-
 Invoke-WebRequest -Uri $url -OutFile "$env:USERPROFILE\bin\argocd.exe"
+```
 
-## 7.2 Add the directory to PATH
+Add the directory to the user PATH:
 
+``` powershell
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
 
 [Environment]::SetEnvironmentVariable(
@@ -295,138 +345,139 @@ $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     "User"
 )
 
+# Also update PATH in the current PowerShell session:
 $env:Path += ";$env:USERPROFILE\bin"
+```
 
 Verify:
 
+``` powershell
 argocd version --client
+```
 
-Our observed result:
-
-argocd: v3.6.2
-Platform: windows/amd64
+The observed client version in this session was `v3.6.2` on
+`windows/amd64`. Your installed version may differ.
 
 Remember:
 
-- kubectl communicates with Kubernetes.
-- argocd communicates with the ArgoCD API.
-- Installing the CLI does not install ArgoCD inside Kubernetes.
+-   `kubectl` communicates with the Kubernetes API.
+-   `argocd` communicates with the Argo CD API.
+-   Installing the CLI does **not** install Argo CD into Kubernetes.
 
-# ============================================================
-# 8. CONNECT ARGOCD TO A PRIVATE GITHUB REPOSITORY
-# ============================================================
+------------------------------------------------------------------------
 
-This was one of the most important parts of our setup.
+## 8. Give Argo CD read access to the private GitHub repository
 
-Our repository:
+Argo CD must be able to read the repository before it can fetch the
+branch, locate the chart, render manifests, or synchronize resources.
 
+Repository:
+
+``` text
 https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git
+```
 
-A public repository can be read without authentication.
+### 8.1 Why the first CLI attempt failed
 
-A private repository requires credentials.
+The initial command was:
 
-ArgoCD needs permission to read the repository so that it can:
-
-1. Fetch the Git repository.
-2. Find the requested branch.
-3. Read the Helm chart.
-4. Render Kubernetes manifests.
-5. Synchronize the cluster.
-
-## 8.1 Why the first CLI command failed
-
-We initially ran:
-
+``` powershell
 argocd repo add <REPOSITORY_URL>
+```
 
-The CLI returned:
+It failed with:
 
+``` text
 Argo CD server address unspecified
+```
 
-The CLI did not know which ArgoCD server to contact.
+The CLI did not know which Argo CD API server to contact. Log in first:
 
-The CLI must log in first or receive the server address.
-
-Example:
-
+``` powershell
 argocd login localhost:8080 --username admin --password <ADMIN_PASSWORD> --insecure
+```
 
-Alternatively:
+The `--insecure` option skips normal certificate verification; it may be
+used in a local test environment, but should not be treated as a
+production TLS configuration.
 
-argocd repo add <REPOSITORY_URL> --server localhost:8080
+The alternative is to specify the server on the repository command. In
+this setup, we ultimately used a Kubernetes Secret to register the
+repository credentials.
 
-However, we eventually used a Kubernetes Secret instead.
+### 8.2 Understand the GitHub Personal Access Token
 
-That is the method we used for the private repository.
+A Personal Access Token (PAT) is a credential that allows Argo CD to
+authenticate to GitHub.
 
-## 8.2 Understand the GitHub Personal Access Token
+For a fine-grained token, grant access to the intended repository and
+the read permissions required to read repository contents and metadata.
+In our troubleshooting, a token existed but GitHub returned:
 
-A Personal Access Token (PAT) is an authentication credential.
-
-It allows ArgoCD to authenticate to GitHub.
-
-For a fine-grained GitHub token, configure:
-
-- Access to the specific repository.
-- Contents: Read permission.
-- Metadata: Read permission.
-
-We also encountered an authorization error:
-
+``` text
 failed to list refs: authorization failed:
 Write access to repository not granted
+```
 
-This was a GitHub authentication/authorization problem.
+The important lesson is that **creating a token is not the same as
+granting it the correct repository access**. We switched to a classic
+PAT with the appropriate `repo` scope to resolve the issue in this
+setup. Use the least privilege supported by your organization's policy;
+do not assume every token type or scope is interchangeable.
 
-The error appeared even though we had created a PAT.
+### 8.3 The repository Secret: what it does
 
-The important lesson:
+We created a Kubernetes Secret named `private-repo-creds` in the
+`argocd` namespace. It contains:
 
-A token existing does not automatically mean that it has the permissions
-or authentication format required by the Git client.
-
-We switched to a classic PAT with repository access to resolve the
-authentication issue.
-
-For a classic PAT, the private repository access requires the appropriate
-repo scope.
-
-Use the minimum permissions necessary and follow your organization's
-security policy.
-
-## 8.3 Create the Kubernetes Secret
-
-Instead of placing the token inside an Application YAML file,
-we stored the credentials in a Kubernetes Secret.
-
-Secret name:
-
-private-repo-creds
-
-Namespace:
-
-argocd
-
-The Secret contains:
-
-- type: git
-- url: repository URL
-- username: GitHub username
-- password: Personal Access Token
+-   `type: git` --- identifies the credential as Git repository
+    authentication.
+-   `url` --- the repository URL to which the credential applies.
+-   `username` --- the GitHub username.
+-   `password` --- the PAT.
 
 The important label is:
 
+``` text
 argocd.argoproj.io/secret-type=repository
+```
 
-This label tells ArgoCD that the Secret contains repository credentials.
+That label tells Argo CD that this Secret represents repository
+credentials.
 
-## 8.4 Create or update the Secret securely
+### YAML file 2 --- conceptual form of `private-repo-creds`
 
-PowerShell:
+The Secret was created with PowerShell rather than committed as a YAML
+file. This is the equivalent manifest shape for understanding its
+fields. **Do not put a real PAT in this file or commit it to Git.** The
+placeholder below is not a working credential.
 
+``` yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: private-repo-creds
+  namespace: argocd
+  labels:
+    argocd.argoproj.io/secret-type: repository
+type: Opaque
+stringData:
+  type: git
+  url: https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git
+  username: Aagaman-kc
+  password: REPLACE_WITH_A_SECRET_TOKEN
+```
+
+`stringData` is a convenient input field: Kubernetes converts its values
+into the Secret's stored `data` representation. It does not make the
+values encrypted in Git or protect a committed token.
+
+### 8.4 Create or update the Secret securely from PowerShell
+
+This is the method used in our setup:
+
+``` powershell
 $PAT = Read-Host -Prompt "Paste your new GitHub classic PAT" -AsSecureString
-
 $PATPlain = [System.Net.NetworkCredential]::new("", $PAT).Password
 
 $REPO = "https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git"
@@ -440,116 +491,135 @@ kubectl -n argocd create secret generic private-repo-creds `
   --from-literal=password=$PATPlain `
   --dry-run=client -o yaml | kubectl apply -f -
 
-kubectl -n argocd label secret private-repo-creds argocd.argoproj.io/secret-type=repository --overwrite
-
-What happened?
-
-1. Read-Host securely prompts for the PAT.
-2. The token is converted to a string for the Kubernetes command.
-3. The old Secret is removed if it exists.
-4. A new Secret is created.
-5. The required ArgoCD label is attached.
-
-Important:
-
-The token is still present temporarily in the PowerShell variable.
-Clear it after use:
+kubectl -n argocd label secret private-repo-creds `
+  argocd.argoproj.io/secret-type=repository --overwrite
 
 Remove-Variable PAT
 Remove-Variable PATPlain
+```
 
-This does not guarantee secure erasure from process memory or command
-history, but it reduces accidental exposure.
+What each step does:
 
-Never print the Secret's YAML when it contains a real credential.
+1.  `Read-Host -AsSecureString` prompts for the token without ordinary
+    plaintext console echo.
+2.  The token is converted to a plaintext string because the Kubernetes
+    command needs to pass it as a value.
+3.  The previous Secret is deleted if it exists.
+4.  `kubectl create secret ... --dry-run=client -o yaml` generates a
+    Secret manifest without immediately creating it.
+5.  The pipeline sends that manifest to `kubectl apply`.
+6.  The Argo CD repository label is attached.
+7.  The PowerShell variables are removed to reduce accidental exposure.
 
-## 8.5 Verify the Secret label
+Removing variables does **not** guarantee secure erasure from process
+memory, shell history, or every logging surface. Avoid echoing the
+token, and rotate it if exposed.
 
+### 8.5 Verify the Secret without printing its credential
+
+``` powershell
 kubectl -n argocd get secret private-repo-creds -o jsonpath='{.metadata.labels}'
+```
 
-Expected:
+Expected label:
 
+``` json
 {"argocd.argoproj.io/secret-type":"repository"}
+```
 
-Do not use:
+Avoid printing the Secret's full YAML. Kubernetes Secret values are
+commonly Base64-encoded; **Base64 is encoding, not encryption**.
 
-kubectl get secret private-repo-creds -n argocd -o yaml
+------------------------------------------------------------------------
 
-to inspect a real credential.
+## 9. Understand the repository layout
 
-The password field is Base64-encoded, not encrypted.
+The relevant layout in our repository is:
 
-# ============================================================
-# 9. UNDERSTAND THE GITOPS DIRECTORY STRUCTURE
-# ============================================================
-
-Our repository uses this general structure:
-
+``` text
 CloudForge/
-|
-+-- platform/
-|   +-- charts/
-|   |   +-- cloudforge/
-|   |   +-- sample-app/
-|   |
-|   +-- argocd/
-|       +-- ingress.yaml
-|
-+-- gitops/
-    |
-    +-- argocd/
-    |   +-- cloudforge-production.yaml
-    |   +-- sample-app-production.yaml
-    |
-    +-- envs/
-        |
-        +-- production/
-            +-- cloudforge-values.yaml
-            +-- sample-app-values.yaml
+├── platform/
+│   ├── charts/
+│   │   ├── cloudforge/
+│   │   └── sample-app/
+│   └── argocd/
+│       └── ingress.yaml
+│
+└── gitops/
+    ├── argocd/
+    │   ├── cloudforge-production.yaml
+    │   └── sample-app-production.yaml
+    │
+    └── envs/
+        └── production/
+            ├── cloudforge-values.yaml
+            └── sample-app-values.yaml
+```
 
-What is the purpose of each directory?
+Each directory has a different responsibility:
 
-platform/charts/
+  -----------------------------------------------------------------------
+  Location                            Responsibility
+  ----------------------------------- -----------------------------------
+  `platform/charts/`                  Helm chart templates and chart
+                                      metadata: how each application is
+                                      rendered into Kubernetes resources
 
-Contains the Helm charts.
+  `gitops/argocd/`                    Argo CD Application resources:
+                                      which repository, revision, chart
+                                      path, values file, and destination
+                                      to use
 
-gitops/argocd/
+  `gitops/envs/`                      Environment-specific Helm values:
+                                      how a chart is configured for a
+                                      particular environment
 
-Contains ArgoCD Application definitions.
+  `platform/argocd/`                  Initial Argo CD platform
+                                      configuration, including the
+                                      dashboard Ingress
+  -----------------------------------------------------------------------
 
-gitops/envs/
+This separation is valuable because the same chart can be reused with
+different values for development, staging, or production.
 
-Contains environment-specific Helm values.
+------------------------------------------------------------------------
 
-Why separate them?
+## 10. The four YAML resources to understand
 
-The Helm chart describes how the application is deployed.
+The four YAML examples are separated below. They do not all serve the
+same purpose:
 
-The environment values describe how that application should be configured
-for a particular environment.
+1.  `ingress.yaml` exposes the Argo CD dashboard.
+2.  `private-repo-creds` gives Argo CD authenticated read access to
+    GitHub.
+3.  `cloudforge-production.yaml` tells Argo CD how to deploy CloudForge.
+4.  `sample-app-production.yaml` tells Argo CD how to deploy the sample
+    app.
 
-The ArgoCD Application connects Git to the Kubernetes cluster.
+The first three are based on configuration recorded in this learning
+session. The source note records the sample application's file name and
+chart/value-file layout, but does **not** include the actual contents of
+`sample-app-production.yaml`. Therefore, YAML file 4 below is a clearly
+marked parallel example based on the CloudForge Application pattern.
+Confirm its chart path and values-file path against the actual
+repository before applying it.
 
-This separation becomes especially useful when we introduce staging
-and production.
+### YAML file 1 --- `platform/argocd/ingress.yaml`
 
-# ============================================================
-# 10. UNDERSTAND AN ARGOCD APPLICATION
-# ============================================================
+See Section 6. This is a Kubernetes `Ingress`, not an Argo CD
+`Application`. It controls how browser traffic reaches the Argo CD
+server Service.
 
-An ArgoCD Application is a Kubernetes custom resource.
+### YAML file 2 --- `private-repo-creds` Secret
 
-It tells ArgoCD:
+See Section 8.3. This is a Kubernetes `Secret`, not an Argo CD
+`Application`. It supplies repository authentication to Argo CD. The
+actual setup created it through PowerShell, so keep the PAT out of
+source control.
 
-- Which Git repository to read.
-- Which branch to follow.
-- Which directory contains the deployment configuration.
-- Which Kubernetes cluster to deploy into.
-- Which namespace to use.
-- How synchronization should work.
+### YAML file 3 --- `gitops/argocd/cloudforge-production.yaml`
 
-Example:
-
+``` yaml
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
@@ -578,543 +648,579 @@ spec:
       selfHeal: true
     syncOptions:
       - CreateNamespace=true
+```
 
-Understand the important fields:
+### YAML file 4 --- `gitops/argocd/sample-app-production.yaml`
 
-apiVersion
+**Illustrative pattern --- verify against the real repository before
+applying.** The original note confirms the file name,
+`platform/charts/sample-app` chart directory,
+`gitops/envs/production/sample-app-values.yaml` values file, and
+`cf-sample-app` namespace, but it does not show the complete manifest.
 
-Identifies the ArgoCD Application API version.
-
+``` yaml
+apiVersion: argoproj.io/v1alpha1
 kind: Application
+metadata:
+  name: sample-app-production
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: default
 
-Tells Kubernetes that this is an ArgoCD Application resource.
+  source:
+    repoURL: https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git
+    targetRevision: main
+    path: platform/charts/sample-app
+    helm:
+      valueFiles:
+        - ../../../gitops/envs/production/sample-app-values.yaml
 
-metadata.name
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cf-sample-app
 
-The name of the Application inside ArgoCD.
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+```
 
-metadata.namespace
+### Deep explanation: understand the CloudForge Application field by field
 
-ArgoCD Applications are stored in the argocd namespace.
+An Argo CD `Application` is a Kubernetes custom resource. It is a
+deployment instruction for Argo CD: it identifies the source of the
+desired configuration and where that configuration should be applied.
 
-project: default
+#### A. Resource identity
 
-Uses the default ArgoCD AppProject.
+``` yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cloudforge-production
+  namespace: argocd
+```
 
-repoURL
+-   `apiVersion` selects the Argo CD Application API.
+-   `kind: Application` tells Kubernetes this is an Argo CD custom
+    resource.
+-   `metadata.name` is the Application's name in Argo CD.
+-   `metadata.namespace: argocd` stores the Application object in the
+    namespace where this Argo CD installation watches Applications.
 
-The GitHub repository ArgoCD reads.
+Notice the distinction: the Application object lives in `argocd`, while
+the application workloads are deployed into `cloudforge-system`.
 
-targetRevision: main
+#### B. Finalizer
 
-Tells ArgoCD to track the main branch.
+``` yaml
+finalizers:
+  - resources-finalizer.argocd.argoproj.io
+```
 
-path
+A finalizer lets Argo CD perform its configured cleanup behavior when
+the Application resource is deleted. With this resource finalizer,
+deleting the Application can also delete resources managed by that
+Application. Treat Application deletion as potentially destructive,
+especially when persistent data is involved.
 
-The directory containing the Helm chart.
+#### C. Project
 
-helm.valueFiles
+``` yaml
+spec:
+  project: default
+```
 
-The environment-specific values file used to customize the chart.
+An AppProject groups Applications and can restrict which repositories,
+destinations, and resource kinds they may use. This example uses the
+built-in `default` project. More controlled environments should define
+an appropriately restricted AppProject rather than assuming the default
+project is the desired long-term security boundary.
 
-destination.server
+#### D. Source: where desired configuration comes from
 
-https://kubernetes.default.svc means the Kubernetes cluster where
-ArgoCD itself is running.
+``` yaml
+source:
+  repoURL: https://github.com/Aagaman-kc/CloudForge-Self-Service-Cloud-Deployment-Reliability-Platform.git
+  targetRevision: main
+  path: platform/charts/cloudforge
+```
 
-destination.namespace
+-   `repoURL` identifies the Git repository.
+-   `targetRevision: main` tells Argo CD which branch, tag, or commit to
+    follow. Here it follows `main`.
+-   `path` identifies the directory inside the repository that contains
+    the Helm chart.
 
-The namespace where the application will be deployed.
+Argo CD does not deploy "the whole GitHub repository." It reads the
+configured source and renders the chart at the specified path.
 
-CreateNamespace=true
+#### E. Helm values: how this environment customizes the chart
 
-Allows ArgoCD to create the destination namespace if it does not exist.
+``` yaml
+helm:
+  valueFiles:
+    - ../../../gitops/envs/production/cloudforge-values.yaml
+```
 
-## 10.1 Understand automated synchronization
+The chart contains reusable templates. The values file supplies
+configuration for this deployment, such as image settings, replica
+counts, service settings, or other chart-defined values.
 
-automated:
+The relative path is evaluated in relation to the chart source path.
+Verify the path in the actual repository; a wrong path can produce a
+values-file-not-found or manifest-generation error.
 
-  prune: true
-  selfHeal: true
+**Important distinction:**
 
-These two options are important.
+-   Helm chart = reusable deployment template.
+-   Helm values = configuration supplied to that template.
+-   Argo CD Application = tells Argo CD which chart and values to
+    render, and where to deploy the result.
 
-prune: true
+#### F. Destination: where resources should go
 
-If a resource is removed from Git, ArgoCD can remove that resource
-from Kubernetes during synchronization.
+``` yaml
+destination:
+  server: https://kubernetes.default.svc
+  namespace: cloudforge-system
+```
 
-selfHeal: true
+-   `server: https://kubernetes.default.svc` points to the Kubernetes
+    API server for the cluster in which Argo CD is running (the
+    in-cluster destination).
+-   `namespace: cloudforge-system` is the target namespace for
+    namespaced resources rendered by this Application.
 
-If somebody manually changes a managed resource in Kubernetes,
-ArgoCD can detect the difference and restore the Git-defined state.
+The Application object itself remains in `argocd`; the CloudForge
+workload resources are sent to `cloudforge-system`.
 
-Example:
+#### G. Sync policy: how Argo CD should reconcile
 
-Git says:
+``` yaml
+syncPolicy:
+  automated:
+    prune: true
+    selfHeal: true
+  syncOptions:
+    - CreateNamespace=true
+```
 
-replicas: 2
+**Automated sync** allows Argo CD to apply changes from the configured
+Git source without requiring a person to press Sync for every detected
+change.
 
-Someone manually runs:
+**`prune: true`** allows Argo CD to delete managed resources that were
+removed from the desired configuration in Git when a sync occurs. This
+is useful for removing obsolete resources, but it can be dangerous if
+applied carelessly.
 
-kubectl scale deployment cloudforge-production-api --replicas=5
+**`selfHeal: true`** allows Argo CD to correct live changes that drift
+from the Git-defined desired state. For example, if Git declares two
+replicas and someone manually scales the Deployment to five, Argo CD can
+restore the Git-defined value.
 
-With selfHeal enabled, ArgoCD can restore the replica count to 2.
+**`CreateNamespace=true`** tells Argo CD to create the destination
+namespace if it does not already exist.
 
-This is the GitOps reconciliation process.
+Prune and self-heal are powerful. Review resource ownership and
+persistence carefully---especially for databases, PVCs, and other
+stateful resources---before enabling automated deletion or
+reconciliation.
 
-Important:
+------------------------------------------------------------------------
 
-Prune and selfHeal are powerful.
+## 11. Why the old Helm releases were removed
 
-Use them carefully, especially with databases and persistent resources.
+CloudForge and the sample app had originally been installed with Helm:
 
-Always understand which resources are managed before enabling automated
-deletion.
-
-# ============================================================
-# 11. WHY WE REMOVED THE OLD HELM RELEASES
-# ============================================================
-
-Initially, CloudForge and the sample application were installed using Helm.
-
-We then wanted ArgoCD to become their deployment manager.
-
-The old releases were removed:
-
+``` powershell
 helm uninstall cloudforge -n cloudforge-system
-
 helm uninstall sample-app -n cf-sample-app
+```
 
-Why?
+We removed the previous Helm releases as part of transferring deployment
+management to Argo CD. The goal was to avoid two independent deployment
+workflows trying to manage the same application resources.
 
-We wanted to avoid having two different deployment workflows managing
-the same application resources.
+### Protect persistent data first
 
-Before deleting the releases, we needed to preserve important data.
+Before uninstalling, inspect the database PVC:
 
-We checked the PostgreSQL PVC:
-
+``` powershell
 kubectl get pvc -n cloudforge-system
+```
 
-Expected:
+The recorded PVC was:
 
+``` text
 data-cloudforge-postgres-0   Bound
+```
 
-The PVC stores persistent database data.
+A PVC stores persistent data. Whether a PVC survives a Helm uninstall
+depends on how the chart and storage resources are configured. Never
+assume it will survive: inspect the actual resources and retention
+behavior before removing a release.
 
-Deleting a Helm release does not necessarily delete the PVC.
-Its retention depends on the resource configuration and storage behavior.
+Also:
 
-Always verify the PVC before and after changing deployment ownership.
+-   Do not delete namespaces merely to transfer management to Argo CD.
+-   Argo CD can deploy into an existing namespace.
+-   Do not assume uninstalling a Helm release makes every resource safe
+    to delete.
+-   Verify the PVC and database data before and after changing
+    deployment ownership.
 
-Important:
+------------------------------------------------------------------------
 
-Do not delete the namespaces just to transfer management to ArgoCD.
+## 12. Create the Argo CD Applications
 
-ArgoCD can deploy into existing namespaces.
+After the Application manifests are committed and pushed to GitHub,
+apply the Application resources to the cluster:
 
-Also, do not assume that removing a Helm release automatically makes
-every resource safe to delete. Inspect the actual resources and ownership.
-
-# ============================================================
-# 12. APPLY THE ARGOCD APPLICATIONS
-# ============================================================
-
-Once the Application YAML files were committed and pushed to GitHub,
-we applied them to Kubernetes.
-
-Command:
-
+``` powershell
 kubectl apply -f gitops/argocd/
+```
 
-Our observed output:
+The observed output was:
 
+``` text
 application.argoproj.io/cloudforge-production created
-
 application.argoproj.io/sample-app-production created
+```
 
-This means Kubernetes accepted the Application resources.
+This confirms that Kubernetes accepted the Application objects. It does
+**not** prove that Argo CD successfully authenticated to GitHub,
+rendered the Helm charts, or deployed the workloads.
 
-It does not yet prove that ArgoCD successfully fetched Git or deployed
-the applications.
+That distinction is fundamental:
 
-# ============================================================
-# 13. UNDERSTAND ARGOCD SYNC AND HEALTH STATUS
-# ============================================================
+-   `kubectl apply` created the Argo CD instructions.
+-   Argo CD still has to process those instructions.
 
-We checked:
+------------------------------------------------------------------------
 
+## 13. Read Sync status and Health status correctly
+
+Watch the Applications:
+
+``` powershell
 kubectl get applications -n argocd -w
+```
 
-Our observed output initially showed:
+The initial observed output was:
 
+``` text
 NAME                    SYNC STATUS   HEALTH STATUS
 cloudforge-production   Unknown       Healthy
 sample-app-production   Unknown       Healthy
+```
 
-What do these statuses mean?
+Sync and Health describe different dimensions.
 
-## Sync Status
+### Sync status
 
-Synced
+  -----------------------------------------------------------------------
+  Status                              Meaning
+  ----------------------------------- -----------------------------------
+  `Synced`                            The live resources match the
+                                      desired configuration rendered from
+                                      Git
 
-The resources in Kubernetes match the desired configuration from Git.
+  `OutOfSync`                         The live resources differ from the
+                                      desired configuration
 
-OutOfSync
+  `Unknown`                           Argo CD cannot currently determine
+                                      the comparison/sync status
+  -----------------------------------------------------------------------
 
-The actual Kubernetes resources differ from the desired Git state.
+### Health status
 
-Unknown
+  Status          Meaning
+  --------------- -----------------------------------------------------
+  `Healthy`       Resources evaluated by Argo CD are healthy
+  `Progressing`   Resources are still being created or becoming ready
+  `Degraded`      One or more resources are unhealthy
+  `Missing`       An expected resource is missing
 
-ArgoCD cannot currently determine the synchronization status.
+An Application can be Healthy but OutOfSync. For example, a Deployment
+may have healthy Pods while its replica count differs from the value
+declared in Git.
 
-This can happen when it cannot fetch the repository or render the
-configuration, among other problems.
+Our initial `Unknown` + `Healthy` result did not prove that GitOps was
+working. We still needed to verify repository access and manifest
+generation.
 
-## Health Status
+------------------------------------------------------------------------
 
-Healthy
+## 14. Troubleshoot private repository access
 
-The resources ArgoCD evaluates are healthy.
+The main error was:
 
-Progressing
-
-Resources are still being created or becoming ready.
-
-Degraded
-
-One or more resources are unhealthy.
-
-Missing
-
-Expected resources have not been created.
-
-Important distinction:
-
-Sync status and health status are different.
-
-An application can be Healthy but OutOfSync.
-
-For example, a manually changed Deployment may still have healthy Pods,
-even though it no longer matches Git.
-
-Our initial Unknown + Healthy result was not proof that GitOps was working.
-
-We needed to investigate the repository connection.
-
-# ============================================================
-# 14. TROUBLESHOOTING THE PRIVATE REPOSITORY
-# ============================================================
-
-The main issue we encountered was:
-
+``` text
 failed to list refs: authorization failed:
 Write access to repository not granted
+```
 
-This meant ArgoCD was having trouble accessing GitHub.
+This indicated that Argo CD could not successfully access the Git
+repository. Investigate systematically rather than repeatedly changing
+settings at random.
 
-We investigated:
+### 14.1 Check the repository Secret label
 
-1. Whether the repository URL was correct.
-2. Whether the GitHub token had sufficient permissions.
-3. Whether the Kubernetes Secret existed.
-4. Whether the Secret had the correct ArgoCD label.
-5. Whether ArgoCD's repo-server could fetch the repository.
-
-## 14.1 Inspect the repository Secret label
-
+``` powershell
 kubectl -n argocd get secret private-repo-creds -o jsonpath='{.metadata.labels}'
+```
 
 Expected:
 
+``` json
 {"argocd.argoproj.io/secret-type":"repository"}
+```
 
-## 14.2 Inspect repo-server logs
+### 14.2 Inspect repo-server logs
 
+The repo-server fetches Git content and renders Helm manifests:
+
+``` powershell
 kubectl logs -n argocd deployment/argocd-repo-server --tail=30
+```
 
-Filter useful messages in PowerShell:
+Filter relevant lines in PowerShell:
 
-kubectl logs -n argocd deployment/argocd-repo-server --tail=30 | Select-String -Pattern "github|repo|error"
+``` powershell
+kubectl logs -n argocd deployment/argocd-repo-server --tail=30 |
+    Select-String -Pattern "github|repo|error"
+```
 
-The repo-server is responsible for fetching Git and rendering the chart.
+Common clues:
 
-Possible errors:
+  -----------------------------------------------------------------------
+  Error or symptom                    What it can indicate
+  ----------------------------------- -----------------------------------
+  `401 Unauthorized`                  Authentication failed or
+                                      credentials were not accepted
 
-401 Unauthorized
+  `403 Forbidden`                     Authenticated identity lacks
+                                      required permission
 
-Authentication failed.
+  Repository not found                URL may be wrong, or the private
+                                      repository is not accessible to the
+                                      token
 
-403 Forbidden
+  Unable to resolve `refs/heads/main` Branch may not exist, or GitHub
+                                      access failed
 
-The authenticated identity does not have sufficient permission.
+  Values file not found               `helm.valueFiles` path may be
+                                      incorrect
+  -----------------------------------------------------------------------
 
-Repository not found
+### 14.3 Inspect Application conditions and events
 
-The URL may be incorrect, or the private repository may not be accessible
-with the supplied credentials.
-
-Unable to resolve refs/heads/main
-
-The branch may not exist, or GitHub access may have failed.
-
-Values file not found
-
-The values file path in the Application YAML may be incorrect.
-
-## 14.3 Force ArgoCD to refresh
-
-ArgoCD can cache repository failures.
-
-After updating credentials, request a hard refresh.
-
-kubectl -n argocd annotate application cloudforge-production argocd.argoproj.io/refresh=hard --overwrite
-
-kubectl -n argocd annotate application sample-app-production argocd.argoproj.io/refresh=hard --overwrite
-
-What does hard refresh mean?
-
-It tells ArgoCD to refresh the Application and bypass cached
-repository information.
-
-Then watch:
-
-kubectl get applications -n argocd -w
-
-## 14.4 Restart repo-server if necessary
-
-If credentials are correct but the repo-server appears stuck:
-
-kubectl -n argocd rollout restart deployment argocd-repo-server
-
-Check rollout:
-
-kubectl rollout status deployment/argocd-repo-server -n argocd
-
-Then request another hard refresh.
-
-Do not restart components randomly. First inspect the logs and
-Application conditions.
-
-## 14.5 Inspect Application details
-
+``` powershell
 kubectl describe application cloudforge-production -n argocd
+```
 
-For a shorter output:
+For a shorter view:
 
-kubectl describe application cloudforge-production -n argocd | Select-Object -Last 30
+``` powershell
+kubectl describe application cloudforge-production -n argocd |
+    Select-Object -Last 30
+```
 
 Look for:
 
-- Conditions
-- Events
-- Repository errors
-- Helm rendering errors
-- Missing values files
+-   Conditions and events.
+-   Repository authentication or authorization errors.
+-   Helm rendering errors.
+-   Missing chart or values files.
 
-The Application's status and conditions usually provide more useful
-information than repeatedly running kubectl get applications.
+The Application's conditions often explain the failure more clearly than
+the summary table from `kubectl get applications`.
 
-# ============================================================
-# 15. WHAT WE LEARNED FROM THE PRIVATE REPOSITORY ISSUE
-# ============================================================
+### 14.4 Request a hard refresh after changing credentials
 
-The private repository issue taught us several important concepts.
+``` powershell
+kubectl -n argocd annotate application cloudforge-production `
+    argocd.argoproj.io/refresh=hard --overwrite
 
-1. A private GitHub repository requires authentication.
+kubectl -n argocd annotate application sample-app-production `
+    argocd.argoproj.io/refresh=hard --overwrite
+```
 
-2. ArgoCD needs repository credentials before it can fetch Git content.
+A hard refresh asks Argo CD to refresh the Application and bypass cached
+repository information. Then watch the status again:
 
-3. A Kubernetes Secret can store repository credentials.
+``` powershell
+kubectl get applications -n argocd -w
+```
 
-4. The label argocd.argoproj.io/secret-type=repository tells ArgoCD
-   that the Secret contains repository authentication information.
+### 14.5 Restart repo-server only if needed
 
-5. The repo-server performs Git operations and Helm rendering.
+If credentials are correct but the repo-server appears stuck, a restart
+may be appropriate after checking logs and Application conditions:
 
-6. A successful kubectl apply of an Application does not mean that
-   the application has been deployed.
+``` powershell
+kubectl -n argocd rollout restart deployment argocd-repo-server
+kubectl rollout status deployment/argocd-repo-server -n argocd
+```
 
-7. ArgoCD's Sync status and Health status represent different things.
+Then request another hard refresh. Do not restart components without
+first gathering evidence.
 
-8. A hard refresh can make ArgoCD retry repository access.
+------------------------------------------------------------------------
 
-9. Logs and Application conditions are essential debugging tools.
+## 15. Verify the actual Kubernetes resources
 
-This is real GitOps troubleshooting, not just installing a tool.
+Do not rely only on the Argo CD dashboard. Inspect the cluster directly:
 
-# ============================================================
-# 16. CHECK WHAT IS ACTUALLY RUNNING
-# ============================================================
-
-Do not rely only on ArgoCD's dashboard.
-
-Verify the Kubernetes resources directly.
-
-CloudForge:
-
-kubectl get pods -n cloudforge-system
-
-Sample application:
-
-kubectl get pods -n cf-sample-app
-
-Deployments:
-
-kubectl get deployments -n cloudforge-system
-
-Persistent storage:
-
-kubectl get pvc -n cloudforge-system
-
-Applications:
-
+``` powershell
+# Argo CD Applications
 kubectl get applications -n argocd
 
-These commands help distinguish between:
+# CloudForge
+kubectl get pods -n cloudforge-system
+kubectl get deployments -n cloudforge-system
+kubectl get pvc -n cloudforge-system
 
-- ArgoCD reporting a problem.
-- A resource actually failing in Kubernetes.
-- A repository connection failure.
-- An application that has not finished starting.
+# Sample application
+kubectl get pods -n cf-sample-app
+```
 
-# ============================================================
-# 17. VERIFY THE DEPLOYED APPLICATIONS
-# ============================================================
+These checks help separate different kinds of problems:
 
-Once ArgoCD successfully fetches Git and synchronizes the Applications,
-verify the endpoints.
+-   Argo CD cannot fetch or render Git.
+-   Argo CD has a sync difference.
+-   A Kubernetes resource exists but is unhealthy.
+-   Pods are still starting.
+-   Persistent storage is not bound.
 
-## CloudForge health endpoint
+------------------------------------------------------------------------
 
-curl.exe --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/health
+## 16. Verify application endpoints
 
-Expected example:
+Once the Applications have synchronized and the workloads are ready,
+test the endpoints.
 
+### CloudForge health endpoint
+
+``` powershell
+curl.exe --resolve cloudforge.localhost:80:127.0.0.1 `
+    http://cloudforge.localhost/health
+```
+
+Recorded example response:
+
+``` json
 {"status":"healthy","service":"cloudforge","version":"1.0.0"}
+```
 
-## CloudForge readiness endpoint
+### CloudForge readiness endpoint
 
-curl.exe --resolve cloudforge.localhost:80:127.0.0.1 http://cloudforge.localhost/readyz
+``` powershell
+curl.exe --resolve cloudforge.localhost:80:127.0.0.1 `
+    http://cloudforge.localhost/readyz
+```
 
-Expected example:
+Recorded example response:
 
+``` json
 {"status":"ready","checks":{"database":"ok"}}
+```
 
-Health and readiness are different:
+`/health` indicates whether the application is running. `/readyz`
+indicates whether it is ready to serve traffic; in our example it also
+checks the database connection.
 
-/health
+### Sample application
 
-Checks whether the application is running.
+``` powershell
+curl.exe --resolve sample-app.localhost:80:127.0.0.1 `
+    http://sample-app.localhost/
+```
 
-/readyz
+Recorded example response:
 
-Checks whether the application is ready to serve traffic.
-In our case, this also checks the database connection.
-
-## Sample application
-
-curl.exe --resolve sample-app.localhost:80:127.0.0.1 http://sample-app.localhost/
-
-Expected example:
-
+``` json
 {"service":"sample-app","message":"hello from cloudforge"}
+```
 
-The --resolve option tells curl to resolve the hostname to
-127.0.0.1 for this request.
+The `--resolve` option tells `curl` to resolve the specified hostname to
+`127.0.0.1` for this request. It is useful for testing local Ingress
+host routing without editing the Windows hosts file.
 
-This is useful for testing local Ingress routing without modifying
-the Windows hosts file.
+------------------------------------------------------------------------
 
-# ============================================================
-# 18. UNDERSTAND THE DEPLOYMENT NAME DIFFERENCE
-# ============================================================
+## 17. Understand the Deployment name difference
 
 We initially tried:
 
+``` powershell
 kubectl scale deployment cloudforge-api -n cloudforge-system --replicas=1
+```
 
-It failed:
+Kubernetes returned:
 
+``` text
 deployments.apps "cloudforge-api" not found
+```
 
-Why?
+The actual Deployment name created by the production Helm chart was:
 
-The actual Deployment created by the production Helm chart was:
-
+``` text
 cloudforge-production-api
+```
 
-We discovered the real name by listing the resources:
+We found it by listing the resources:
 
+``` powershell
 kubectl get pods -n cloudforge-system -l component=api
-
-Observed Pods:
-
-cloudforge-production-api-847ff95697-qfhv5
-cloudforge-production-api-847ff95697-r5gfz
-
-Then:
-
-kubectl get deployment cloudforge-production-api -n cloudforge-system
-
-Observed:
-
-NAME                        READY   UP-TO-DATE   AVAILABLE
-cloudforge-production-api   2/2     2            2
-
-Later, we observed:
-
-cloudforge-production-api   3/3     3            3
-
-Important lesson:
-
-Never assume the Deployment name.
-
-Helm charts often generate names using release names and helper templates.
-
-Find the actual name first:
-
 kubectl get deployments -n cloudforge-system
+```
 
-Then scale the correct Deployment:
+The observed Deployment was `cloudforge-production-api`, initially with
+`2/2` Pods Ready and later `3/3`.
 
-kubectl scale deployment cloudforge-production-api -n cloudforge-system --replicas=1
+The lesson: do not guess resource names. Helm charts often construct
+names using the Helm release name and helper templates. Query Kubernetes
+for the actual name.
 
-However, if ArgoCD has selfHeal enabled and Git specifies another replica
-count, ArgoCD may restore the Git-defined value.
+If you manually scale a Deployment while Argo CD has `selfHeal: true`,
+Argo CD may restore the replica count declared in Git. For a lasting
+change, update the relevant Helm values file in Git and let Argo CD
+reconcile it.
 
-For a persistent change, update the Helm values file in Git rather
-than manually scaling the Deployment.
+------------------------------------------------------------------------
 
-# ============================================================
-# 19. UNDERSTAND THE COMPLETE GITOPS WORKFLOW
-# ============================================================
+## 18. The complete GitOps reconciliation loop
 
-The workflow now looks like this:
-
+``` text
 Developer changes application or deployment configuration
                          |
                          v
                     Git commit
                          |
                          v
-                    Git push
+                     Git push
                          |
                          v
-                  GitHub repository
+                 GitHub repository
                          |
                          v
-                  ArgoCD detects change
+                Argo CD detects change
                          |
                          v
                    Repo server
                          |
                          v
-                Reads Helm chart and values
+             Reads chart and Helm values
                          |
                          v
-               Application controller
+              Application controller
                          |
                          v
                 Kubernetes API server
@@ -1124,262 +1230,246 @@ Developer changes application or deployment configuration
                          |
                          v
                  Application running
+```
 
-The important difference from our earlier workflow:
+The important change is not merely that Argo CD can deploy a chart. It
+is that Git becomes the reviewed, version-controlled source of desired
+deployment state, and Argo CD continuously works to reconcile the
+cluster with it.
 
-Earlier:
+------------------------------------------------------------------------
 
-Developer -> Helm command -> Kubernetes
+## 19. Essential GitOps vocabulary
 
-Now:
+  -----------------------------------------------------------------------
+  Term                                Meaning
+  ----------------------------------- -----------------------------------
+  GitOps                              Managing application and
+                                      infrastructure state using
+                                      declarative configuration stored in
+                                      Git
 
-Developer -> Git -> ArgoCD -> Kubernetes
+  Declarative configuration           Describes the desired result rather
+                                      than every imperative step
 
-This is the main idea behind GitOps.
+  Reconciliation                      Comparing actual state with desired
+                                      state and correcting differences
 
-# ============================================================
-# 20. IMPORTANT GITOPS TERMS
-# ============================================================
+  Application                         Argo CD resource connecting a
+                                      source repository/path to a
+                                      destination
 
-GitOps
+  Sync                                Applying the desired configuration
+                                      to the destination cluster
 
-A way of managing infrastructure and application deployments using
-declarative configuration stored in Git.
+  Synced                              Live resources match the desired
+                                      rendered configuration
 
-Declarative configuration
+  OutOfSync                           Live resources differ from the
+                                      desired rendered configuration
 
-Describes the desired state, not every individual step needed to reach it.
+  Self-heal                           Automatically correcting live drift
+                                      from the Git-defined state
 
-Reconciliation
+  Prune                               Deleting managed resources that are
+                                      no longer present in the desired
+                                      configuration, during sync
 
-The process of comparing actual state with desired state and correcting
-differences.
+  Repo server                         Fetches repository content and
+                                      renders deployment manifests
 
-Application
+  CRD                                 Kubernetes API extension that
+                                      defines a custom resource type
 
-An ArgoCD resource that defines the source repository and deployment
-destination.
+  PAT                                 Personal Access Token used to
+                                      authenticate to GitHub
+  -----------------------------------------------------------------------
 
-Sync
+------------------------------------------------------------------------
 
-The process of applying the desired configuration from Git to Kubernetes.
+## 20. Security lessons
 
-Synced
+### Never commit tokens
 
-The actual resources match the desired configuration.
+Do not put a GitHub PAT in:
 
-OutOfSync
-
-The actual resources differ from the desired configuration.
-
-Self-heal
-
-ArgoCD automatically corrects manual changes that conflict with Git.
-
-Prune
-
-ArgoCD deletes managed resources that have been removed from Git.
-
-Repo-server
-
-The component that fetches repository content and renders manifests.
-
-CRD
-
-A Custom Resource Definition that adds a new resource type to Kubernetes.
-
-PAT
-
-A Personal Access Token used to authenticate to GitHub.
-
-# ============================================================
-# 21. SECURITY LESSONS
-# ============================================================
-
-We learned some important security practices while connecting the
-private GitHub repository.
-
-## Never commit tokens to Git
-
-Do not place a GitHub PAT inside:
-
-- Application YAML
-- Helm values
-- GitHub repository files
-- Documentation
-- Screenshots
+-   Application YAML.
+-   Helm values.
+-   Git repository files.
+-   Documentation.
+-   Screenshots or shared terminal output.
 
 Use Kubernetes Secrets or an appropriate external secret-management
 solution.
 
-## Base64 is not encryption
+### Base64 is not encryption
 
-A Kubernetes Secret's data is commonly represented using Base64.
+Kubernetes Secret `data` values are commonly Base64-encoded. Anyone who
+obtains the encoded value can decode it. Use appropriate cluster
+security controls, including encryption at rest where supported.
 
-Anyone who obtains the encoded value can decode it.
+### Avoid printing Secret manifests
 
-Therefore, Base64 does not protect a credential.
+Do not casually run commands that print the complete credential-bearing
+Secret, such as:
 
-## Do not expose Secret YAML
-
-Avoid:
-
+``` powershell
 kubectl get secret private-repo-creds -n argocd -o yaml
+```
 
-This can expose the encoded token.
+Prefer checking metadata and labels without revealing the password.
 
-## Revoke exposed tokens
+### Rotate exposed credentials
 
-If a token has appeared in shared terminal output, logs, screenshots
-or chat history:
+If a token appears in shared terminal output, logs, screenshots, source
+control, or chat history:
 
-1. Open GitHub token settings.
-2. Revoke the exposed token.
-3. Generate a replacement with the minimum required permissions.
-4. Update the Kubernetes Secret.
-5. Refresh the ArgoCD Applications.
+1.  Revoke the exposed token in GitHub.
+2.  Generate a replacement with the minimum required permissions.
+3.  Update the Kubernetes Secret.
+4.  Request an Argo CD hard refresh.
+5.  Confirm repository access is restored.
 
-Previously exposed tokens should not be reused.
+Do not continue using a token that has been exposed.
 
-## Production considerations
+### Production considerations
 
-For a real production cluster, also consider:
+For a production cluster, consider:
 
-- Encryption at rest for Kubernetes Secrets.
-- External secret managers.
-- Least-privilege GitHub permissions.
-- ArgoCD RBAC.
-- Secure TLS configuration.
-- Credential rotation.
-- Audit logging.
+-   Encryption at rest for Kubernetes Secrets.
+-   External secret managers.
+-   Least-privilege GitHub permissions.
+-   Argo CD RBAC and restricted AppProjects.
+-   Proper TLS configuration.
+-   Credential rotation.
+-   Audit logging.
+-   Careful review of automated prune and self-heal behavior.
 
-# ============================================================
-# 22. TROUBLESHOOTING QUICK REFERENCE
-# ============================================================
+------------------------------------------------------------------------
 
-| Problem | Likely cause | What to check |
-|---|---|---|
-| argocd command not recognized | CLI missing from PATH | Install CLI and verify PATH |
-| ArgoCD server address unspecified | CLI not logged in | argocd login |
-| Application CRD missing | ArgoCD CRD not installed | kubectl get crd |
-| Repository authorization failed | Invalid or insufficient PAT | Token permissions and Secret |
-| Repository not found | Wrong URL or inaccessible private repo | repoURL and credentials |
-| Application Unknown | Comparison or repository failure | describe application |
-| Values file not found | Incorrect values file path | Application Helm configuration |
-| Deployment not found | Incorrect Deployment name | kubectl get deployments |
-| Application OutOfSync | Git and cluster differ | Inspect Application diff |
-| Pods not Ready | Application or dependency problem | kubectl describe pod and logs |
-| Ingress returns 404 | No matching Ingress rule or host | kubectl get ingress |
+## 21. Troubleshooting quick reference
 
-Useful commands:
+  --------------------------------------------------------------------------------------------
+  Problem                 Likely cause            First checks
+  ----------------------- ----------------------- --------------------------------------------
+  `argocd` command not    CLI missing or not in   Install CLI; inspect PATH; run
+  recognized              PATH                    `argocd version --client`
 
+  Argo CD server address  CLI has no server       Log in with `argocd login` or specify the
+  unspecified             target/session          server
+
+  Application CRD missing Argo CD CRDs not        `kubectl get crd applications.argoproj.io`
+                          installed/ready         
+
+  Repository              Invalid token or        Token permissions, Secret fields, Secret
+  authorization failed    insufficient repository label
+                          access                  
+
+  Repository not found    Wrong URL or token      Check `repoURL` and credentials
+                          cannot access private   
+                          repository              
+
+  Application status is   Comparison or           `kubectl describe application ...` and
+  Unknown                 repository-generation   repo-server logs
+                          failure                 
+
+  Values file not found   Incorrect Helm values   Check `helm.valueFiles` relative to the
+                          path                    chart path
+
+  Deployment not found    Assumed the wrong       `kubectl get deployments -n <namespace>`
+                          generated name          
+
+  Application OutOfSync   Git and live resources  Inspect the Application diff and source
+                          differ                  values
+
+  Pods not Ready          Workload,               `kubectl describe pod` and container logs
+                          configuration, image,   
+                          or dependency problem   
+
+  Ingress returns 404     Host/path rule or       `kubectl get ingress` and inspect controller
+                          Ingress controller      setup
+                          issue                   
+  --------------------------------------------------------------------------------------------
+
+### Useful command collection
+
+``` powershell
 kubectl get applications -n argocd
-
 kubectl describe application cloudforge-production -n argocd
-
 kubectl logs -n argocd deployment/argocd-repo-server --tail=30
-
 kubectl get pods -n argocd
 
 kubectl get deployments -n cloudforge-system
-
 kubectl get pods -n cloudforge-system
-
 kubectl get pvc -n cloudforge-system
+kubectl get pods -n cf-sample-app
+```
 
-# ============================================================
-# 23. WHAT WE HAVE ACCOMPLISHED
-# ============================================================
+------------------------------------------------------------------------
 
-During this ArgoCD learning session, we:
+## 22. What we accomplished
 
-1. Installed ArgoCD into our kind cluster.
+During this milestone, we:
 
-2. Learned about ArgoCD's internal components.
+1.  Installed Argo CD into the kind cluster.
+2.  Learned the responsibilities of its main components.
+3.  Verified its Kubernetes resources and CRDs.
+4.  Accessed the dashboard using port-forwarding.
+5.  Exposed the dashboard through an Ingress.
+6.  Installed the Argo CD CLI on Windows.
+7.  Learned how the CLI connects to the Argo CD API.
+8.  Connected Argo CD to a private GitHub repository.
+9.  Created a Kubernetes Secret for repository credentials.
+10. Learned why the repository Secret needs the Argo CD label.
+11. Investigated GitHub PAT authentication and authorization errors.
+12. Inspected repo-server logs and Application conditions.
+13. Used a hard refresh to retry repository access.
+14. Created Argo CD Application resources.
+15. Connected Helm charts to environment-specific GitOps values.
+16. Learned automated sync, pruning, and self-healing.
+17. Removed old Helm releases as part of transferring deployment
+    management.
+18. Checked persistent storage before changing release ownership.
+19. Verified Kubernetes resources and application endpoints.
+20. Investigated why the generated Deployment name differed from our
+    assumption.
+21. Practiced diagnosing real GitOps problems.
 
-3. Verified ArgoCD's Kubernetes resources and CRDs.
+------------------------------------------------------------------------
 
-4. Accessed the ArgoCD dashboard using port-forwarding.
+## 23. Final mental model
 
-5. Exposed the dashboard through an Ingress.
+Keep the responsibilities separate:
 
-6. Installed the ArgoCD CLI on Windows.
-
-7. Learned how the CLI connects to the ArgoCD server.
-
-8. Connected ArgoCD to a private GitHub repository.
-
-9. Created a Kubernetes Secret for repository credentials.
-
-10. Learned why the repository Secret needs the ArgoCD label.
-
-11. Investigated GitHub PAT authentication errors.
-
-12. Learned how to inspect repo-server logs.
-
-13. Learned how to force an ArgoCD hard refresh.
-
-14. Created ArgoCD Application resources.
-
-15. Connected Helm charts to GitOps configuration.
-
-16. Learned automated synchronization, pruning and self-healing.
-
-17. Removed the old Helm releases before transferring deployment
-    management to ArgoCD.
-
-18. Verified Kubernetes resources and persistent storage.
-
-19. Investigated why a Deployment name differed from our assumption.
-
-20. Practiced debugging actual GitOps issues.
-
-These are important practical DevOps and Kubernetes skills.
-
-# ============================================================
-# 24. FINAL MENTAL MODEL
-# ============================================================
-
-Remember these three responsibilities:
-
-GitHub:
-
-Stores the desired deployment configuration.
-
-ArgoCD:
-
-Continuously compares Git with Kubernetes and synchronizes changes.
-
-Kubernetes:
-
-Runs the actual application workloads.
+-   **GitHub:** stores the desired deployment configuration and its
+    history.
+-   **Argo CD:** reads Git, renders the desired manifests, compares them
+    with the cluster, and synchronizes according to policy.
+-   **Kubernetes:** accepts the resources and runs the application
+    workloads.
 
 In one sentence:
 
-Git defines what should run, ArgoCD makes Kubernetes match Git,
-and Kubernetes runs the application.
+> Git defines what should run, Argo CD works to make Kubernetes match
+> Git, and Kubernetes runs the application.
 
 That is GitOps.
 
-# ============================================================
-# 25. NEXT LEARNING STEPS
-# ============================================================
+------------------------------------------------------------------------
 
-After confirming that both Applications are Synced and Healthy,
-continue with the next CloudForge milestones:
+## 24. Next learning steps
 
-1. Verify CloudForge and sample-app endpoints.
-2. Demonstrate GitOps by changing a Helm value in Git.
-3. Watch ArgoCD detect and synchronize the change.
-4. Introduce staging and production branches.
-5. Create separate ArgoCD Applications for each environment.
-6. Add environment-specific Helm values.
-7. Introduce Prometheus for metrics collection.
-8. Introduce Grafana for monitoring and dashboards.
+After confirming both Applications are `Synced` and `Healthy`:
 
-The next major concept is:
+1.  Verify the CloudForge and sample-app endpoints.
+2.  Demonstrate GitOps by changing a Helm value in Git.
+3.  Watch Argo CD detect and synchronize the change.
+4.  Introduce staging and production environments.
+5.  Create separate Applications for each environment.
+6.  Maintain environment-specific Helm values.
+7.  Add Prometheus for metrics collection.
+8.  Add Grafana for monitoring and dashboards.
 
-A developer changes Git -> ArgoCD detects the change ->
-Kubernetes updates automatically.
-
-That is the practical demonstration of GitOps.
+**The next practical exercise:** change a deployment value in Git, push
+the commit, and observe Argo CD detect the difference and update
+Kubernetes without manually running `helm upgrade`.
