@@ -1,0 +1,20 @@
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cloudforge-api
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloudforge      # ← stable (chart name)
+      component: api                          # ← stable (component)
+      # REMOVED: app.kubernetes.io/instance (varies per release)
+  namespaceSelector:
+    matchNames:
+      - cloudforge-system
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 15s
