@@ -7,7 +7,16 @@ WORKDIR /src
 COPY pyproject.toml ./
 COPY app ./app
 
-RUN pip install --no-cache-dir --prefix=/install .
+# --mount=type=cache keeps downloaded wheels across builds.
+# First build: 1-2 minutes. Every rebuild after: ~10 seconds.
+# --index-url points at TUNA (Tsinghua) mirror — much faster from Asia.
+RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
+    pip install \
+    --default-timeout=120 \
+    --retries=10 \
+    --index-url https://pypi.tuna.tsinghua.edu.cn/simple \
+    --prefix=/install \
+    .
 
 # ---------- Runtime: slim, non-root ----------
 FROM python:3.12-slim AS runtime
