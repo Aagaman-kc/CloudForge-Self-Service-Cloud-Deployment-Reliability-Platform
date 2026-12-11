@@ -1,6 +1,4 @@
-
 from prometheus_client import Counter, Histogram
-
 
 # Total application health checks
 HEALTH_CHECKS_TOTAL = Counter(

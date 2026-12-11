@@ -78,7 +78,7 @@ def test_readyz_returns_503_when_database_check_fails(monkeypatch):
 
     monkeypatch.setattr(main_module, "get_engine", lambda: BrokenEngine())
     response = client.get("/readyz")
-    assert response.stSatus_code == 503
+    assert response.status_code == 503
     assert response.json()["status"] == "not_ready"
     assert response.json()["checks"]["database"] == "error"
 

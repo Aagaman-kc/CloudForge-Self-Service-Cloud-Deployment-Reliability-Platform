@@ -6,6 +6,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
+from collections.abc import Awaitable, Callable
 
 from app.db import get_engine
 from app.metrics import (
@@ -80,7 +81,9 @@ def metrics() -> Response:
 
 
 @app.middleware("http")
-async def record_http_metrics(request: Request, call_next):
+async def record_http_metrics(
+    request: Request, call_next: Callable[[Request], Awaitable[Response]]
+) -> Response:
     """Record every HTTP request with status class + latency."""
     start = time.time()
     response = await call_next(request)
