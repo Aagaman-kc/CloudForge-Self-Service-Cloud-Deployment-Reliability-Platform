@@ -1,12 +1,12 @@
 import os
 import time
+from collections.abc import Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from sqlalchemy import text
-from collections.abc import Awaitable, Callable
 
 from app.db import get_engine
 from app.metrics import (
